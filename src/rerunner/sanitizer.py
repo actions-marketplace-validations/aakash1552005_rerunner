@@ -8,6 +8,7 @@ An optional PII backend can be supplied as ``pii_redactor`` and runs after the b
 
 from __future__ import annotations
 
+import base64
 from collections.abc import Iterable
 import dataclasses
 import hashlib
@@ -15,7 +16,7 @@ import hmac
 import json
 import os
 import re
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 if TYPE_CHECKING:
@@ -169,14 +170,29 @@ def get_env_redact_patterns() -> list[tuple[re.Pattern[str], str]]:
     return patterns
 
 
+def get_config_redact_patterns(
+    start: os.PathLike[str] | str | None = None,
+) -> list[tuple[re.Pattern[str], str]]:
+    """Load compiled custom redaction patterns from rerunner.toml or pyproject.toml."""
+    from rerunner.config import config_sanitizer_patterns
+
+    return config_sanitizer_patterns(os.fspath(start) if start is not None else None)
+
+
 def sanitize_string(
     text: str,
     custom_patterns: list[tuple[re.Pattern[str], str]] | None = None,
     pii_redactor: PiiRedactor | None = None,
+    *,
+    pseudonymizer: Pseudonymizer | None = None,
 ) -> str:
     """Scan and scrub sensitive API tokens and PII from arbitrary strings."""
     if not text:
         return text
+    if pseudonymizer is not None:
+        if pii_redactor is not None:
+            raise ValueError("pseudonymizer and pii_redactor cannot be combined")
+        return _sanitize_with_pseudonyms(text, pseudonymizer, custom_patterns)
     sanitized = text
 
     # Redact credit card numbers (delimiters or valid Luhn)
@@ -203,13 +219,16 @@ def sanitize_string(
     for pattern, replacement in SECRET_PATTERNS:
         sanitized = pattern.sub(replacement, sanitized)
 
-    # Apply custom user patterns and environment variable patterns
+    # Apply custom user patterns, environment variable patterns, and project config patterns
     all_custom: list[tuple[re.Pattern[str], str]] = []
     if custom_patterns:
         all_custom.extend(custom_patterns)
     env_patterns = get_env_redact_patterns()
     if env_patterns:
         all_custom.extend(env_patterns)
+    config_patterns = get_config_redact_patterns()
+    if config_patterns:
+        all_custom.extend(config_patterns)
 
     for pattern, replacement in all_custom:
         sanitized = pattern.sub(replacement, sanitized)
@@ -225,40 +244,55 @@ def sanitize_url(
     url: str,
     custom_patterns: list[tuple[re.Pattern[str], str]] | None = None,
     pii_redactor: PiiRedactor | None = None,
+    *,
+    pseudonymizer: Pseudonymizer | None = None,
 ) -> str:
-    """Sanitize secrets from URL query parameters (e.g. ?key=AIza...) and path components."""
+    """Remove userinfo and scrub paths, query parameters and fragments."""
     if not url:
         return url
 
+    def clean(value: str) -> str:
+        return sanitize_string(
+            value,
+            custom_patterns=custom_patterns,
+            pii_redactor=pii_redactor,
+            pseudonymizer=pseudonymizer,
+        )
+
+    def clean_params(raw: str) -> str:
+        params = []
+        for key, value in parse_qsl(raw, keep_blank_values=True):
+            sensitive = key.lower().strip() in SENSITIVE_QUERY_PARAMS
+            params.append((key, "[REDACTED]" if sensitive else clean(value)))
+        return urlencode(params)
+
     parts = urlsplit(url)
-    if not parts.query:
-        return sanitize_string(url, custom_patterns=custom_patterns, pii_redactor=pii_redactor)
+    netloc = parts.netloc.rsplit("@", 1)[-1]
+    fragment = parts.fragment
+    if not parts.query and "=" not in fragment:
+        # Keep whole-URL custom patterns working on query-free URLs.
+        return clean(urlunsplit((parts.scheme, netloc, parts.path, "", fragment)))
 
-    query_params = parse_qsl(parts.query, keep_blank_values=True)
-    sanitized_params: list[tuple[str, str]] = []
+    # Fragments may contain a plain anchor, a parameter list or a client-side route.
+    route, sep, params = fragment.partition("?")
+    if sep and "=" not in route:
+        fragment = clean(route) + sep + clean_params(params)
+    elif "=" in fragment:
+        fragment = clean_params(fragment)
+    else:
+        fragment = clean(fragment)
 
-    for k, v in query_params:
-        k_lower = k.lower().strip()
-        if k_lower in SENSITIVE_QUERY_PARAMS:
-            sanitized_params.append((k, "[REDACTED]"))
-        else:
-            sanitized_val = sanitize_string(
-                v, custom_patterns=custom_patterns, pii_redactor=pii_redactor
-            )
-            sanitized_params.append((k, sanitized_val))
-
-    clean_query = urlencode(sanitized_params)
-    clean_path = sanitize_string(
-        parts.path, custom_patterns=custom_patterns, pii_redactor=pii_redactor
+    return urlunsplit(
+        (parts.scheme, netloc, clean(parts.path), clean_params(parts.query), fragment)
     )
-
-    return urlunsplit((parts.scheme, parts.netloc, clean_path, clean_query, parts.fragment))
 
 
 def sanitize_headers(
     headers: dict[str, str],
     custom_patterns: list[tuple[re.Pattern[str], str]] | None = None,
     pii_redactor: PiiRedactor | None = None,
+    *,
+    pseudonymizer: Pseudonymizer | None = None,
 ) -> dict[str, str]:
     """Scrub sensitive HTTP headers before writing to cassette."""
     sanitized: dict[str, str] = {}
@@ -268,7 +302,10 @@ def sanitize_headers(
             sanitized[k_lower] = "[REDACTED]"
         else:
             sanitized[k_lower] = sanitize_string(
-                value, custom_patterns=custom_patterns, pii_redactor=pii_redactor
+                value,
+                custom_patterns=custom_patterns,
+                pii_redactor=pii_redactor,
+                pseudonymizer=pseudonymizer,
             )
     return sanitized
 
@@ -277,6 +314,8 @@ def sanitize_payload(
     data: Any,
     custom_patterns: list[tuple[re.Pattern[str], str]] | None = None,
     pii_redactor: PiiRedactor | None = None,
+    *,
+    pseudonymizer: Pseudonymizer | None = None,
 ) -> Any:
     """Recursively sanitize dicts, lists, and strings for safe storage without mutating numbers or booleans."""
     if hasattr(data, "model_dump") and callable(data.model_dump):
@@ -285,21 +324,35 @@ def sanitize_payload(
                 data.model_dump(mode="python"),
                 custom_patterns=custom_patterns,
                 pii_redactor=pii_redactor,
+                pseudonymizer=pseudonymizer,
             )
         except Exception:  # nosec B110
             pass
     if dataclasses.is_dataclass(data) and not isinstance(data, type):
         try:
             return sanitize_payload(
-                dataclasses.asdict(data), custom_patterns=custom_patterns, pii_redactor=pii_redactor
+                dataclasses.asdict(data),
+                custom_patterns=custom_patterns,
+                pii_redactor=pii_redactor,
+                pseudonymizer=pseudonymizer,
             )
         except Exception:  # nosec B110
             pass
     if isinstance(data, str):
-        return sanitize_string(data, custom_patterns=custom_patterns, pii_redactor=pii_redactor)
+        return sanitize_string(
+            data,
+            custom_patterns=custom_patterns,
+            pii_redactor=pii_redactor,
+            pseudonymizer=pseudonymizer,
+        )
     if isinstance(data, dict):
         cleaned_keys = [
-            sanitize_string(str(k), custom_patterns=custom_patterns, pii_redactor=pii_redactor)
+            sanitize_string(
+                str(k),
+                custom_patterns=custom_patterns,
+                pii_redactor=pii_redactor,
+                pseudonymizer=pseudonymizer,
+            )
             if isinstance(k, str)
             else k
             for k in data
@@ -310,10 +363,25 @@ def sanitize_payload(
         for (k, v), clean_k in zip(data.items(), cleaned_keys, strict=True):
             # Keep every record when two keys sanitize to the same placeholder
             if clean_k in result or (clean_k != k and clean_k in reserved):
-                suffix = 2
-                while f"{clean_k}#{suffix}" in result or f"{clean_k}#{suffix}" in reserved:
-                    suffix += 1
-                clean_k = f"{clean_k}#{suffix}"
+                max_tries = len(data) + len(reserved) + 10
+                for suffix in range(2, max_tries):
+                    candidate = f"{clean_k}#{suffix}"
+                    if candidate not in result and candidate not in reserved:
+                        clean_k = candidate
+                        break
+            # Explicit credential fields are redacted even without pseudonymization.
+            if isinstance(k, str) and k.lower().strip() in (
+                SENSITIVE_HEADERS | SENSITIVE_QUERY_PARAMS
+            ):
+                result[clean_k] = "[REDACTED]"
+                # Preserve existing provider labels only for a full match. Never
+                # retain unmatched text or pass a credential to a pseudonymizer.
+                if pseudonymizer is None and isinstance(v, str):
+                    for pattern, replacement in SECRET_PATTERNS:
+                        if pattern.fullmatch(v):
+                            result[clean_k] = replacement
+                            break
+                continue
             # If the key is specifically version/semver, do not redact the value as an IP
             if (
                 isinstance(k, str)
@@ -323,32 +391,62 @@ def sanitize_payload(
                 result[clean_k] = v
             else:
                 result[clean_k] = sanitize_payload(
-                    v, custom_patterns=custom_patterns, pii_redactor=pii_redactor
+                    v,
+                    custom_patterns=custom_patterns,
+                    pii_redactor=pii_redactor,
+                    pseudonymizer=pseudonymizer,
                 )
         return result
     if isinstance(data, list):
         return [
-            sanitize_payload(item, custom_patterns=custom_patterns, pii_redactor=pii_redactor)
+            sanitize_payload(
+                item,
+                custom_patterns=custom_patterns,
+                pii_redactor=pii_redactor,
+                pseudonymizer=pseudonymizer,
+            )
             for item in data
         ]
     if isinstance(data, tuple):
         return tuple(
-            sanitize_payload(item, custom_patterns=custom_patterns, pii_redactor=pii_redactor)
+            sanitize_payload(
+                item,
+                custom_patterns=custom_patterns,
+                pii_redactor=pii_redactor,
+                pseudonymizer=pseudonymizer,
+            )
             for item in data
         )
     return data
+
+
+def sanitize_buffered_response(
+    body: bytes, *, pii_redactor: PiiRedactor | None = None
+) -> tuple[str, bool]:
+    """Return a sanitized cassette body and whether replay must decode base64."""
+    try:
+        text = body.decode("utf-8")
+    except UnicodeDecodeError:
+        # Keep undecodable bytes reversible while scrubbing embedded text before storage.
+        text = body.decode("utf-8", errors="surrogateescape")
+        clean = sanitize_string(text, pii_redactor=pii_redactor)
+        payload = clean.encode("utf-8", errors="surrogateescape")
+        return base64.b64encode(payload).decode("ascii"), True
+    return sanitize_body(text, pii_redactor=pii_redactor), False
 
 
 def sanitize_body(
     body: str,
     custom_patterns: list[tuple[re.Pattern[str], str]] | None = None,
     pii_redactor: PiiRedactor | None = None,
+    *,
+    pseudonymizer: Pseudonymizer | None = None,
 ) -> str:
     """Parse JSON bodies to safely redact string values while preserving numbers, booleans, and structure.
 
     Falls back to string sanitization if the payload is not valid JSON.
     """
-    if not body:
+    if not body or not isinstance(body, str):
         return body
 
     trimmed = body.strip()
@@ -358,13 +456,21 @@ def sanitize_body(
         try:
             parsed = json.loads(trimmed)
             sanitized_data = sanitize_payload(
-                parsed, custom_patterns=custom_patterns, pii_redactor=pii_redactor
+                parsed,
+                custom_patterns=custom_patterns,
+                pii_redactor=pii_redactor,
+                pseudonymizer=pseudonymizer,
             )
             return json.dumps(sanitized_data, ensure_ascii=False)
         except (json.JSONDecodeError, TypeError, ValueError):
             pass
 
-    return sanitize_string(body, custom_patterns=custom_patterns, pii_redactor=pii_redactor)
+    return sanitize_string(
+        body,
+        custom_patterns=custom_patterns,
+        pii_redactor=pii_redactor,
+        pseudonymizer=pseudonymizer,
+    )
 
 
 # How far settling looks back across a chunk boundary: literal characters kept in front of a
@@ -375,18 +481,18 @@ _SETTLE_REACH = 128
 
 def _common_prefix_length(left: str, right: str) -> int:
     limit = min(len(left), len(right))
-    index = 0
-    while index < limit and left[index] == right[index]:
-        index += 1
-    return index
+    for index in range(limit):
+        if left[index] != right[index]:
+            return index
+    return limit
 
 
 def _common_suffix_length(left: str, right: str) -> int:
     limit = min(len(left), len(right))
-    index = 0
-    while index < limit and left[-1 - index] == right[-1 - index]:
-        index += 1
-    return index
+    for index in range(limit):
+        if left[-1 - index] != right[-1 - index]:
+            return index
+    return limit
 
 
 def _absorbed_head(chunk: str, clean: str, target: str, start: int, limit: int) -> int:
@@ -410,6 +516,8 @@ def sanitize_chunks(
     chunks: list[str],
     custom_patterns: list[tuple[re.Pattern[str], str]] | None = None,
     pii_redactor: PiiRedactor | None = None,
+    *,
+    pseudonymizer: Pseudonymizer | None = None,
 ) -> list[str]:
     """Sanitize streamed chunks so a value split across chunk boundaries is still redacted.
 
@@ -430,11 +538,21 @@ def sanitize_chunks(
     within a small multiple of the stream instead of growing with its square.
     """
     cleaned = [
-        sanitize_string(chunk, custom_patterns=custom_patterns, pii_redactor=pii_redactor)
+        sanitize_string(
+            chunk,
+            custom_patterns=custom_patterns,
+            pii_redactor=pii_redactor,
+            pseudonymizer=pseudonymizer,
+        )
         for chunk in chunks
     ]
     joined = "".join(chunks)
-    target = sanitize_string(joined, custom_patterns=custom_patterns, pii_redactor=pii_redactor)
+    target = sanitize_string(
+        joined,
+        custom_patterns=custom_patterns,
+        pii_redactor=pii_redactor,
+        pseudonymizer=pseudonymizer,
+    )
     if "".join(cleaned) == target:
         return cleaned
 
@@ -477,7 +595,10 @@ def sanitize_chunks(
         else:
             window = joined[aligned - context : consumed]
             settled = sanitize_string(
-                window, custom_patterns=custom_patterns, pii_redactor=pii_redactor
+                window,
+                custom_patterns=custom_patterns,
+                pii_redactor=pii_redactor,
+                pseudonymizer=pseudonymizer,
             )
             base = aligned_start - context
             agreed = _common_prefix_length(settled, target[base : base + len(settled)])
@@ -522,7 +643,12 @@ def find_sensitive_leaks(
                 _collect_strings(item)
 
     _collect_strings(data)
-    patterns = SECRET_PATTERNS + (custom_patterns or []) + get_env_redact_patterns()
+    patterns = (
+        SECRET_PATTERNS
+        + (custom_patterns or [])
+        + get_env_redact_patterns()
+        + get_config_redact_patterns()
+    )
 
     for text in text_to_scan:
         for match in _CARD_REGEX.finditer(text):
@@ -696,7 +822,13 @@ class Pseudonymizer:
     _SSN_RE = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
     _CC_RE = re.compile(r"\b(?:\d[ -]*?){13,16}\b")
 
-    def __init__(self, seed: str | bytes | None = None) -> None:
+    def __init__(
+        self,
+        seed: str | bytes | None = None,
+        *,
+        email_domain: Literal["example.test", "example.org"] = "example.test",
+    ) -> None:
+        self._email_domain = email_domain
         raw_seed = seed or os.getenv("RERUNNER_PSEUDONYM_SEED") or "rerunner-default-seed"
         self._key = raw_seed.encode("utf-8") if isinstance(raw_seed, str) else raw_seed
 
@@ -706,7 +838,7 @@ class Pseudonymizer:
     def pseudonymize_email(self, email: str) -> str:
         """Return a deterministic synthetic email address preserving RFC/EmailStr validity."""
         digest = self._digest("email", email.lower())
-        return f"user_{digest[:10]}@example.test"
+        return f"user_{digest[:10]}@{self._email_domain}"
 
     def pseudonymize_uuid(self, value: str) -> str:
         """Return a deterministic valid UUIDv4-formatted identifier."""
@@ -757,6 +889,61 @@ class Pseudonymizer:
         if isinstance(payload, dict):
             return {k: self.pseudonymize_payload(v) for k, v in payload.items()}
         return payload
+
+
+# One pass over the remaining PII prevents generated values from being redacted
+# or pseudonymized a second time by a later overlapping pattern.
+_PII_REPLACEMENTS = {"[REDACTED_EMAIL]", "[REDACTED_SSN]", "[REDACTED_PHONE]"}
+_PHONE_RE = next(pat for pat, repl in SECRET_PATTERNS if repl == "[REDACTED_PHONE]")
+_PSEUDONYM_RE = re.compile(
+    "|".join(
+        f"(?P<{name}>{pattern.pattern})"
+        for name, pattern in (
+            ("email", Pseudonymizer._EMAIL_RE),
+            ("uuid", Pseudonymizer._UUID_RE),
+            ("card", _CARD_REGEX),
+            ("ssn", Pseudonymizer._SSN_RE),
+            ("phone", _PHONE_RE),
+            ("ip", _IP_REGEX),
+        )
+    )
+)
+
+
+def _sanitize_with_pseudonyms(
+    text: str,
+    pseudonymizer: Pseudonymizer,
+    custom_patterns: list[tuple[re.Pattern[str], str]] | None,
+) -> str:
+    """Redact credentials and custom secrets first; preserve supported PII formats."""
+    for pattern, replacement in SECRET_PATTERNS:
+        if replacement not in _PII_REPLACEMENTS:
+            text = pattern.sub(replacement, text)
+    for pattern, replacement in (
+        (custom_patterns or []) + get_env_redact_patterns() + get_config_redact_patterns()
+    ):
+        text = pattern.sub(replacement, text)
+
+    def replace(match: re.Match[str]) -> str:
+        value = match.group(0)
+        kind = match.lastgroup
+        if kind == "email":
+            return pseudonymizer.pseudonymize_email(value)
+        if kind == "uuid":
+            return pseudonymizer.pseudonymize_uuid(value)
+        if kind == "ssn":
+            return pseudonymizer.pseudonymize_ssn(value)
+        if kind == "card":
+            if _is_luhn_valid(re.sub(r"\D", "", value)):
+                return pseudonymizer.pseudonymize_credit_card(value)
+            return "[REDACTED_CREDIT_CARD]" if " " in value or "-" in value else value
+        if kind == "phone":
+            return "[REDACTED_PHONE]"
+        if kind == "ip" and _is_probable_ip(value):
+            return "[REDACTED_IP_ADDRESS]"
+        return value
+
+    return _PSEUDONYM_RE.sub(replace, text)
 
 
 # Alias for backward compatibility with tutorial and generic payload sanitization

@@ -13,6 +13,7 @@ import hashlib
 import inspect
 import json
 import threading
+from time import perf_counter_ns, time
 import typing
 from collections.abc import Callable
 from pathlib import Path
@@ -22,7 +23,7 @@ from pydantic import BaseModel
 
 from rerunner.cassette import Cassette
 from rerunner.models import CassetteEntry
-from rerunner.sanitizer import sanitize_payload
+from rerunner.sanitizer import sanitize_payload, sanitize_string
 
 if TYPE_CHECKING:
     pass
@@ -134,32 +135,68 @@ def compute_side_effect_key(name: str, args: tuple[Any, ...], kwargs: dict[str, 
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def _clean_arguments(
+    args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> tuple[list[Any], dict[str, Any]]:
+    return sanitize_payload(list(args)), sanitize_payload(kwargs)
+
+
+def _match_recorded_call(
+    cassette: Cassette, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> tuple[str, CassetteEntry | None]:
+    """Consume only a call with the same name and sanitized arguments."""
+    cleaned_args, cleaned_kwargs = _clean_arguments(args, kwargs)
+    call_key = compute_side_effect_key(name, tuple(cleaned_args), cleaned_kwargs)
+    # Stored arguments have already passed through the sanitizer.
+    matches = [
+        entry
+        for entry in cassette.entries
+        if entry.entry_type in ("side_effect", "tool")
+        and entry.side_effect_name == name
+        and compute_side_effect_key(
+            name, tuple(entry.side_effect_args or []), entry.side_effect_kwargs or {}
+        )
+        == call_key
+    ]
+    return call_key, _get_and_advance_cursor(call_key, matches)
+
+
+@dataclasses.dataclass(frozen=True)
+class CassetteToken:
+    """Context bindings to restore when leaving a cassette scope."""
+
+    cassette: contextvars.Token[Cassette | None]
+    mode: contextvars.Token[str]
+    fork_step: contextvars.Token[int | None]
+    step: contextvars.Token[int]
+    cursors: contextvars.Token[dict[str, int] | None]
+
+
 def set_active_cassette(
     cassette: Cassette | Path | str | None,
     mode: str = "replay",
     fork_step: int | None = None,
-) -> contextvars.Token[Cassette | None]:
-    """Set the active cassette context for side-effect recording and stubbing.
+) -> CassetteToken:
+    """Activate a cassette and return the token for reset_active_cassette."""
+    if isinstance(cassette, (Path, str)):
+        cassette = Cassette.load(cassette) if mode == "replay" else Cassette(cassette)
 
-    Returns the ContextVar token so nested contexts can be restored cleanly.
-    """
-    _ACTIVE_MODE_VAR.set(mode)
-    _ACTIVE_FORK_STEP_VAR.set(fork_step)
-    _CURRENT_SIDE_EFFECT_STEP_VAR.set(0)
-    _SIDE_EFFECT_CURSORS_VAR.set({})
-
-    if cassette is None:
-        return _ACTIVE_CASSETTE.set(None)
-    if isinstance(cassette, Cassette):
-        return _ACTIVE_CASSETTE.set(cassette)
-
-    cass_obj = Cassette.load(cassette) if mode == "replay" else Cassette(cassette)
-    return _ACTIVE_CASSETTE.set(cass_obj)
+    return CassetteToken(
+        cassette=_ACTIVE_CASSETTE.set(cassette),
+        mode=_ACTIVE_MODE_VAR.set(mode),
+        fork_step=_ACTIVE_FORK_STEP_VAR.set(fork_step),
+        step=_CURRENT_SIDE_EFFECT_STEP_VAR.set(0),
+        cursors=_SIDE_EFFECT_CURSORS_VAR.set({}),
+    )
 
 
-def reset_active_cassette(token: contextvars.Token[Cassette | None]) -> None:
-    """Reset the active cassette ContextVar to the token's previous value."""
-    _ACTIVE_CASSETTE.reset(token)
+def reset_active_cassette(token: CassetteToken) -> None:
+    """Restore the cassette and its side-effect state in the enclosing context."""
+    _SIDE_EFFECT_CURSORS_VAR.reset(token.cursors)
+    _CURRENT_SIDE_EFFECT_STEP_VAR.reset(token.step)
+    _ACTIVE_FORK_STEP_VAR.reset(token.fork_step)
+    _ACTIVE_MODE_VAR.reset(token.mode)
+    _ACTIVE_CASSETTE.reset(token.cassette)
 
 
 def get_active_cassette() -> Cassette | None:
@@ -182,14 +219,16 @@ def side_effect(name: str | None = None) -> Callable[[F], F]:
             cassette = _ACTIVE_CASSETTE.get()
             mode = _ACTIVE_MODE_VAR.get()
             fork_step = _ACTIVE_FORK_STEP_VAR.get()
-            step = cassette.next_step() if cassette else _CURRENT_SIDE_EFFECT_STEP_VAR.get() + 1
+            step = (
+                cassette.next_interaction_step(fork=mode == "fork")
+                if cassette
+                else _CURRENT_SIDE_EFFECT_STEP_VAR.get() + 1
+            )
             _CURRENT_SIDE_EFFECT_STEP_VAR.set(step)
 
             should_replay = mode == "replay" or (
                 mode == "fork" and fork_step is not None and step <= fork_step
             )
-
-            call_key = compute_side_effect_key(fn_name, args, kwargs)
 
             if should_replay:
                 if cassette is None:
@@ -197,26 +236,7 @@ def side_effect(name: str | None = None) -> Callable[[F], F]:
                         f"Cannot replay side-effect '{fn_name}': no active cassette is configured."
                     )
 
-                matching_entries = [
-                    entry
-                    for entry in cassette.entries
-                    if entry.entry_type in ("side_effect", "tool")
-                    and entry.side_effect_name == fn_name
-                ]
-
-                exact_arg_matches = [
-                    e
-                    for e in matching_entries
-                    if compute_side_effect_key(
-                        e.side_effect_name or "",
-                        tuple(e.side_effect_args or []),
-                        e.side_effect_kwargs or {},
-                    )
-                    == call_key
-                ]
-
-                target_matches = exact_arg_matches if exact_arg_matches else matching_entries
-                matched_entry = _get_and_advance_cursor(call_key, target_matches)
+                call_key, matched_entry = _match_recorded_call(cassette, fn_name, args, kwargs)
                 if matched_entry is not None:
                     return _rehydrate_result(func, matched_entry.side_effect_result)
 
@@ -225,14 +245,18 @@ def side_effect(name: str | None = None) -> Callable[[F], F]:
                     f"Side effects fail closed during replay to prevent unauthorized live execution."
                 )
 
+            timestamp = time()
+            start = perf_counter_ns()
             result = func(*args, **kwargs)
+            duration = perf_counter_ns() - start
 
             if cassette is not None and mode in ("record", "fork", "auto"):
-                cleaned_args = sanitize_payload(list(args))
-                cleaned_kwargs = sanitize_payload(kwargs)
+                cleaned_args, cleaned_kwargs = _clean_arguments(args, kwargs)
                 cleaned_result = sanitize_payload(result)
 
                 entry = CassetteEntry(
+                    timestamp=timestamp,
+                    tool_duration_ns=duration,
                     step=step,
                     entry_type="side_effect",
                     side_effect_name=fn_name,
@@ -250,14 +274,16 @@ def side_effect(name: str | None = None) -> Callable[[F], F]:
             cassette = _ACTIVE_CASSETTE.get()
             mode = _ACTIVE_MODE_VAR.get()
             fork_step = _ACTIVE_FORK_STEP_VAR.get()
-            step = cassette.next_step() if cassette else _CURRENT_SIDE_EFFECT_STEP_VAR.get() + 1
+            step = (
+                cassette.next_interaction_step(fork=mode == "fork")
+                if cassette
+                else _CURRENT_SIDE_EFFECT_STEP_VAR.get() + 1
+            )
             _CURRENT_SIDE_EFFECT_STEP_VAR.set(step)
 
             should_replay = mode == "replay" or (
                 mode == "fork" and fork_step is not None and step <= fork_step
             )
-
-            call_key = compute_side_effect_key(fn_name, args, kwargs)
 
             if should_replay:
                 if cassette is None:
@@ -265,26 +291,7 @@ def side_effect(name: str | None = None) -> Callable[[F], F]:
                         f"Cannot replay side-effect '{fn_name}': no active cassette is configured."
                     )
 
-                matching_entries = [
-                    entry
-                    for entry in cassette.entries
-                    if entry.entry_type in ("side_effect", "tool")
-                    and entry.side_effect_name == fn_name
-                ]
-
-                exact_arg_matches = [
-                    e
-                    for e in matching_entries
-                    if compute_side_effect_key(
-                        e.side_effect_name or "",
-                        tuple(e.side_effect_args or []),
-                        e.side_effect_kwargs or {},
-                    )
-                    == call_key
-                ]
-
-                target_matches = exact_arg_matches if exact_arg_matches else matching_entries
-                matched_entry = _get_and_advance_cursor(call_key, target_matches)
+                call_key, matched_entry = _match_recorded_call(cassette, fn_name, args, kwargs)
                 if matched_entry is not None:
                     return _rehydrate_result(func, matched_entry.side_effect_result)
 
@@ -293,14 +300,18 @@ def side_effect(name: str | None = None) -> Callable[[F], F]:
                     f"Side effects fail closed during replay to prevent unauthorized live execution."
                 )
 
+            timestamp = time()
+            start = perf_counter_ns()
             result = await func(*args, **kwargs)
+            duration = perf_counter_ns() - start
 
             if cassette is not None and mode in ("record", "fork", "auto"):
-                cleaned_args = sanitize_payload(list(args))
-                cleaned_kwargs = sanitize_payload(kwargs)
+                cleaned_args, cleaned_kwargs = _clean_arguments(args, kwargs)
                 cleaned_result = sanitize_payload(result)
 
                 entry = CassetteEntry(
+                    timestamp=timestamp,
+                    tool_duration_ns=duration,
                     step=step,
                     entry_type="side_effect",
                     side_effect_name=fn_name,
@@ -358,31 +369,13 @@ def record_tool(
                 if cassette is None:
                     return func(*args, **kwargs)
 
-                step = cassette.next_step()
+                step = cassette.next_interaction_step(fork=mode == "fork")
                 should_replay = mode == "replay" or (
                     mode == "fork" and fork_step is not None and step <= fork_step
                 )
 
-                call_key = compute_side_effect_key(fn_name, args, kwargs)
-
                 if should_replay:
-                    matching = [
-                        e
-                        for e in cassette.entries
-                        if e.entry_type in ("tool", "side_effect") and e.side_effect_name == fn_name
-                    ]
-                    exact = [
-                        e
-                        for e in matching
-                        if compute_side_effect_key(
-                            e.side_effect_name or "",
-                            tuple(e.side_effect_args or []),
-                            e.side_effect_kwargs or {},
-                        )
-                        == call_key
-                    ]
-                    candidates = exact if exact else matching
-                    match = _get_and_advance_cursor(call_key, candidates)
+                    call_key, match = _match_recorded_call(cassette, fn_name, args, kwargs)
                     if match is not None:
                         if match.side_effect_exception is not None:
                             raise RuntimeError(match.side_effect_exception)
@@ -395,18 +388,22 @@ def record_tool(
 
                 # Record mode execution
                 exc: Exception | None = None
+                timestamp = time()
+                start = perf_counter_ns()
                 try:
                     result = func(*args, **kwargs)
                 except Exception as e:
                     exc = e
                     result = None
+                duration = perf_counter_ns() - start
 
-                cleaned_args = sanitize_payload(list(args))
-                cleaned_kwargs = sanitize_payload(kwargs)
+                cleaned_args, cleaned_kwargs = _clean_arguments(args, kwargs)
                 cleaned_result = sanitize_payload(result) if exc is None else None
-                exc_str = str(exc) if exc is not None else None
+                exc_str = sanitize_string(str(exc)) if exc is not None else None
 
                 entry = CassetteEntry(
+                    timestamp=timestamp,
+                    tool_duration_ns=duration,
                     step=step,
                     entry_type="tool",
                     side_effect_name=fn_name,
@@ -431,31 +428,13 @@ def record_tool(
                 if cassette is None:
                     return await func(*args, **kwargs)
 
-                step = cassette.next_step()
+                step = cassette.next_interaction_step(fork=mode == "fork")
                 should_replay = mode == "replay" or (
                     mode == "fork" and fork_step is not None and step <= fork_step
                 )
 
-                call_key = compute_side_effect_key(fn_name, args, kwargs)
-
                 if should_replay:
-                    matching = [
-                        e
-                        for e in cassette.entries
-                        if e.entry_type in ("tool", "side_effect") and e.side_effect_name == fn_name
-                    ]
-                    exact = [
-                        e
-                        for e in matching
-                        if compute_side_effect_key(
-                            e.side_effect_name or "",
-                            tuple(e.side_effect_args or []),
-                            e.side_effect_kwargs or {},
-                        )
-                        == call_key
-                    ]
-                    candidates = exact if exact else matching
-                    match = _get_and_advance_cursor(call_key, candidates)
+                    call_key, match = _match_recorded_call(cassette, fn_name, args, kwargs)
                     if match is not None:
                         if match.side_effect_exception is not None:
                             raise RuntimeError(match.side_effect_exception)
@@ -467,18 +446,22 @@ def record_tool(
                     )
 
                 exc: Exception | None = None
+                timestamp = time()
+                start = perf_counter_ns()
                 try:
                     result = await func(*args, **kwargs)
                 except Exception as e:
                     exc = e
                     result = None
+                duration = perf_counter_ns() - start
 
-                cleaned_args = sanitize_payload(list(args))
-                cleaned_kwargs = sanitize_payload(kwargs)
+                cleaned_args, cleaned_kwargs = _clean_arguments(args, kwargs)
                 cleaned_result = sanitize_payload(result) if exc is None else None
-                exc_str = str(exc) if exc is not None else None
+                exc_str = sanitize_string(str(exc)) if exc is not None else None
 
                 entry = CassetteEntry(
+                    timestamp=timestamp,
+                    tool_duration_ns=duration,
                     step=step,
                     entry_type="tool",
                     side_effect_name=fn_name,

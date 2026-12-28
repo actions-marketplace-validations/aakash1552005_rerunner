@@ -19,12 +19,12 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout repository
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Set up Python 3.11
-        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.11"
           cache: "pip"
@@ -108,7 +108,8 @@ jobs:
           tools_resp = json.loads(lines[1])
           assert init_resp["result"]["serverInfo"]["name"] == "rerunner"
           tool_names = [t["name"] for t in tools_resp["result"]["tools"]]
-          assert len(tool_names) == 8, f"Unexpected tools: {tool_names}"
+          assert len(tool_names) == 9, f"Unexpected tools: {tool_names}"
+          assert {"compare_cassettes", "diff_cassettes"} <= set(tool_names)
           print("MCP stdio smoke check passed with tools:", tool_names)
           PY
 

@@ -17,7 +17,7 @@ from rerunner.config import config_mode
 from rerunner.matcher import MatchingStrategy
 from rerunner.patcher import ActiveSessionProtocol, reset_active_session, set_active_session
 from rerunner.sanitizer import PiiRedactor
-from rerunner.side_effects import reset_active_cassette, set_active_cassette
+from rerunner.side_effects import CassetteToken, reset_active_cassette, set_active_cassette
 from rerunner.storage import cassette_exists, get_storage_backend, resolve_cassette_ref
 from rerunner.transport import CassetteTransport
 
@@ -50,6 +50,7 @@ class SessionContext:
                 fork_step=transport.fork_step,
                 cassette=transport.cassette,
                 pii_redactor=transport.pii_redactor,
+                strict_order=getattr(transport, "strict_order", False),
             )
         )
         self.cassette = transport.cassette
@@ -82,6 +83,7 @@ class Session:
         pii_redactor: PiiRedactor | None = None,
         semantic_threshold: float = 0.80,
         embedding_fn: Callable[[str], list[float]] | None = None,
+        strict_order: bool = False,
     ) -> None:
         self.cassette_path, self.cassette_uri = resolve_cassette_ref(cassette_path)
         self.requested_mode = mode
@@ -93,13 +95,14 @@ class Session:
         self.pii_redactor = pii_redactor
         self.semantic_threshold = semantic_threshold
         self.embedding_fn = embedding_fn
+        self.strict_order = strict_order
 
         self.effective_mode: ResolvedMode = "record"
         self.transport: CassetteTransport
         self.async_transport: AsyncCassetteTransport
         self.cassette: Cassette
 
-        self._cassette_token: contextvars.Token[Cassette | None] | None = None
+        self._cassette_token: CassetteToken | None = None
         self._patch_token: contextvars.Token[ActiveSessionProtocol | None] | None = None
 
     @property
@@ -120,8 +123,11 @@ class Session:
         exists_and_non_empty = False
         if backend.exists(self.cassette_uri):
             try:
-                raw = backend.read_bytes(self.cassette_uri)
-                exists_and_non_empty = len(raw.strip()) > 0
+                with backend.open_read(self.cassette_uri) as stream:
+                    while chunk := stream.read(8192):
+                        if chunk.strip():
+                            exists_and_non_empty = True
+                            break
             except Exception:
                 exists_and_non_empty = False
 
@@ -160,6 +166,7 @@ class Session:
             pii_redactor=self.pii_redactor,
             semantic_threshold=self.semantic_threshold,
             embedding_fn=self.embedding_fn,
+            strict_order=self.strict_order,
         )
 
         self.async_transport = AsyncCassetteTransport(
@@ -173,6 +180,7 @@ class Session:
             pii_redactor=self.pii_redactor,
             semantic_threshold=self.semantic_threshold,
             embedding_fn=self.embedding_fn,
+            strict_order=self.strict_order,
         )
 
         self._cassette_token = set_active_cassette(

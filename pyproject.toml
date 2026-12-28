@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "rerunner"
-version = "0.3.4"
+version = "0.3.17"
 description = "Deterministic flight recorder, replay engine, and CI test runner for AI agents."
 readme = "README.md"
 license = "Apache-2.0"
@@ -105,6 +105,7 @@ ed25519 = [
     "cryptography>=42.0.0",
 ]
 dev = [
+    "email-validator>=2.0.0",
     "pytest>=8.0.0",
     "pytest-asyncio>=0.23.0",
     "hypothesis>=6.98.0",
@@ -179,6 +180,10 @@ module = "tests.*"
 disallow_untyped_defs = false
 check_untyped_defs = false
 
+[tool.mutmut]
+source_paths = ["src/rerunner"]
+only_mutate = ["src/rerunner/integrity.py", "src/rerunner/sanitizer.py"]
+pytest_add_cli_args_test_selection = ["tests/test_integrity.py", "tests/test_sanitizer.py"]
 [tool.pytest.ini_options]
 minversion = "8.0"
 addopts = "-ra -q --strict-markers"
@@ -199,6 +204,7 @@ name = "Clean inward dependency layers"
 type = "layers"
 layers = [
     "rerunner.cli | rerunner.pytest_plugin",
+    "rerunner.load_gen | rerunner.fuzz",
     "rerunner.mcp_server | rerunner.setup_wizard | rerunner.proxy_server | rerunner.integrations | rerunner.eval_exporter | rerunner.otel | rerunner.reports",
     "rerunner.session",
     "rerunner.transport | rerunner.async_transport | rerunner.patcher",
@@ -207,7 +213,8 @@ layers = [
     "rerunner.cassette",
     "rerunner.matcher | rerunner.storage",
     "rerunner.integrity",
-    "rerunner.sanitizer | rerunner.models | rerunner.config",
+    "rerunner.sanitizer | rerunner.models",
+    "rerunner.config",
 ]
 
 [[tool.importlinter.contracts]]

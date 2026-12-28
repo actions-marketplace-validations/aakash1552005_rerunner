@@ -11,6 +11,7 @@ from rerunner.cassette import Cassette
 from rerunner.integrity import compute_entry_hash, verify_cassette_integrity
 from rerunner.models import CassetteEntry
 from rerunner.sanitizer import (
+    Pseudonymizer,
     find_sensitive_leaks,
     sanitize_chunks,
     sanitize_headers,
@@ -47,14 +48,77 @@ MODEL_PRICING_PER_1M_USD: dict[str, tuple[float, float]] = {
 DEFAULT_INPUT_OUTPUT_PRICING_USD = (2.50, 10.00)
 
 
+def decode_usage_response(body: str) -> dict[str, Any]:
+    """Decode JSON or a terminal SSE event with unambiguous usage.
+
+    Responses API uses completed/incomplete events. Chat Completions needs
+    one final usage chunk followed by [DONE]. Never sum cumulative chunks.
+    """
+    try:
+        data = json.loads(body)
+    except json.JSONDecodeError:
+        data = None
+    else:
+        if isinstance(data, dict):
+            return data
+        raise ValueError("Expected a JSON response object")
+
+    terminal: dict[str, Any] | None = None
+    chat_usage = False
+    done = False
+    event_name = ""
+    lines: list[str] = []
+    for line in body.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        if line.startswith("event:"):
+            event_name = line[6:].removeprefix(" ")
+        elif line.startswith("data:"):
+            lines.append(line[5:].removeprefix(" "))
+        elif not line:
+            if lines:
+                raw = "\n".join(lines)
+                if done:
+                    raise ValueError("Unexpected event after [DONE]")
+                if raw == "[DONE]":
+                    done = True
+                else:
+                    event = json.loads(raw)
+                    if not isinstance(event, dict):
+                        raise ValueError("Invalid SSE event")
+                    kind = event.get("type")
+                    if event_name and event_name != kind:
+                        raise ValueError("Conflicting SSE event type")
+                    if kind in ("response.completed", "response.incomplete"):
+                        response = event.get("response")
+                        if not isinstance(response, dict) or terminal is not None:
+                            raise ValueError("Invalid or ambiguous terminal response")
+                        terminal = response
+                    elif kind in ("response.failed", "error") or event.get("error") is not None:
+                        raise ValueError("Failed SSE response")
+                    elif terminal is not None:
+                        raise ValueError("Unexpected event after terminal response")
+                    elif (
+                        event.get("object") == "chat.completion.chunk"
+                        and event.get("usage") is not None
+                    ):
+                        if not isinstance(event["usage"], dict):
+                            raise ValueError("Invalid chat usage")
+                        terminal = event
+                        chat_usage = True
+            lines = []
+            event_name = ""
+    if lines or terminal is None or (chat_usage and not done):
+        raise ValueError("Missing complete terminal SSE response")
+    return terminal
+
+
 def extract_model_from_bodies(req_body: str, resp_body: str) -> str | None:
     """Extract model identifier from recorded HTTP response or request JSON payloads."""
     for raw in (resp_body, req_body):
         if not raw:
             continue
         try:
-            data = json.loads(raw)
-        except (json.JSONDecodeError, TypeError, ValueError):
+            data = decode_usage_response(raw)
+        except (TypeError, ValueError):
             continue
         if isinstance(data, dict):
             model = data.get("model") or data.get("modelVersion")
@@ -63,11 +127,34 @@ def extract_model_from_bodies(req_body: str, resp_body: str) -> str | None:
     return None
 
 
-def resolve_model_pricing(model: str | None) -> tuple[float, float]:
-    """Return ``(input_usd_per_1M, output_usd_per_1M)`` for ``model`` with prefix matching."""
+def resolve_model_pricing(
+    model: str | None,
+    custom_pricing: dict[str, tuple[float, float]] | None = None,
+) -> tuple[float, float]:
+    """Return ``(input_usd_per_1M, output_usd_per_1M)`` for ``model`` with prefix matching.
+
+    Prioritizes rates configured via ``custom_pricing`` (or ``[tool.rerunner.pricing]`` in pyproject.toml)
+    before falling back to built-in reference rates.
+    """
+    if custom_pricing is None:
+        try:
+            from rerunner.config import config_pricing
+
+            custom_pricing = config_pricing()
+        except Exception:
+            custom_pricing = {}
+
     if not model:
         return DEFAULT_INPUT_OUTPUT_PRICING_USD
     norm = model.lower().strip()
+
+    # 1. Custom rates from pyproject.toml
+    if custom_pricing:
+        for prefix in sorted(custom_pricing.keys(), key=len, reverse=True):
+            if norm == prefix or norm.startswith(f"{prefix}-") or norm.startswith(prefix):
+                return custom_pricing[prefix]
+
+    # 2. Built-in defaults
     for prefix in sorted(MODEL_PRICING_PER_1M_USD.keys(), key=len, reverse=True):
         if norm == prefix or norm.startswith(f"{prefix}-") or norm.startswith(prefix):
             return MODEL_PRICING_PER_1M_USD[prefix]
@@ -81,9 +168,10 @@ def estimate_entry_cost_usd(
     model: str | None = None,
     cache_creation_input_tokens: int = 0,
     cache_read_input_tokens: int = 0,
+    custom_pricing: dict[str, tuple[float, float]] | None = None,
 ) -> float:
     """Calculate estimated API USD cost for a single recorded step, accounting for prompt caching."""
-    in_rate, out_rate = resolve_model_pricing(model)
+    in_rate, out_rate = resolve_model_pricing(model, custom_pricing=custom_pricing)
     if (
         prompt_tokens > 0
         or completion_tokens > 0
@@ -100,18 +188,19 @@ def estimate_entry_cost_usd(
 
 
 def extract_detailed_tokens_from_body(body_str: str) -> dict[str, int]:
-    """Extract prompt, completion, total, and prompt-caching token counts from a JSON response body."""
+    """Extract prompt, completion, total, and prompt-caching token counts from JSON or terminal Responses API SSE."""
     result = {
         "prompt": 0,
         "completion": 0,
         "total": 0,
         "cache_creation_input_tokens": 0,
         "cache_read_input_tokens": 0,
+        "reasoning": 0,
     }
     if not body_str:
         return result
     try:
-        data = json.loads(body_str)
+        data = decode_usage_response(body_str)
         if isinstance(data, dict):
             usage = data.get("usage")
             if isinstance(usage, dict):
@@ -125,6 +214,10 @@ def extract_detailed_tokens_from_body(body_str: str) -> dict[str, int]:
                 cache_read = (
                     usage.get("cache_read_input_tokens") or usage.get("cache_read_tokens") or 0
                 )
+                reasoning = 0
+                details = usage.get("completion_tokens_details", usage.get("output_tokens_details"))
+                if isinstance(details, dict):
+                    reasoning = details.get("reasoning_tokens") or 0
                 total = usage.get("total_tokens")
                 if total is None or not isinstance(total, int):
                     total = int(prompt) + int(comp) + int(cache_creation) + int(cache_read)
@@ -136,6 +229,7 @@ def extract_detailed_tokens_from_body(body_str: str) -> dict[str, int]:
                 result["cache_read_input_tokens"] = (
                     int(cache_read) if isinstance(cache_read, (int, float)) else 0
                 )
+                result["reasoning"] = int(reasoning) if isinstance(reasoning, (int, float)) else 0
                 result["total"] = int(total)
     except (json.JSONDecodeError, TypeError, ValueError, KeyError):
         pass
@@ -436,18 +530,24 @@ def diff_cassettes_report(cassette_a: Path | str, cassette_b: Path | str) -> dic
                     step_drift = True
                     prompt_diffs += 1
                     drift_reasons.append("Prompt modified")
-            elif (
-                e1.entry_type in ("side_effect", "tool")
-                and e2.entry_type in ("side_effect", "tool")
-                and (
+            elif e1.entry_type in ("side_effect", "tool") and e2.entry_type in (
+                "side_effect",
+                "tool",
+            ):
+                if (
                     e1.side_effect_args != e2.side_effect_args
                     or e1.side_effect_kwargs != e2.side_effect_kwargs
-                )
-            ):
-                has_drift = True
-                step_drift = True
-                prompt_diffs += 1
-                drift_reasons.append("Tool args modified")
+                ):
+                    has_drift = step_drift = True
+                    prompt_diffs += 1
+                    drift_reasons.append("Tool args modified")
+                if (
+                    json.dumps(e1.side_effect_result, sort_keys=True)
+                    != json.dumps(e2.side_effect_result, sort_keys=True)
+                    or e1.side_effect_exception != e2.side_effect_exception
+                ):
+                    has_drift = step_drift = True
+                    drift_reasons.append("Tool output modified")
 
         steps_diff.append(
             {
@@ -479,13 +579,15 @@ def diff_cassettes_report(cassette_a: Path | str, cassette_b: Path | str) -> dic
     }
 
 
-def _sanitize_json_or_text(raw_body: str) -> str:
+def _sanitize_json_or_text(raw_body: str, *, pseudonymizer: Pseudonymizer | None = None) -> str:
     """Scrub structured JSON payloads when valid JSON, otherwise sanitize plain text."""
     try:
         body_json = json.loads(raw_body)
-        return json.dumps(sanitize_payload(body_json), separators=(",", ":"))
+        return json.dumps(
+            sanitize_payload(body_json, pseudonymizer=pseudonymizer), separators=(",", ":")
+        )
     except Exception:
-        return sanitize_string(raw_body)
+        return sanitize_string(raw_body, pseudonymizer=pseudonymizer)
 
 
 def scrub_cassette_file(
@@ -493,8 +595,13 @@ def scrub_cassette_file(
     *,
     output_path: Path | str | None = None,
     dry_run: bool = False,
+    pseudonymize: bool = False,
+    seed: str | None = None,
 ) -> dict[str, Any]:
-    """Scrub secrets and PII from a cassette, re-signing its SHA-256 chain."""
+    """Scrub secrets and PII, optionally preserving supported PII formats."""
+    if seed is not None and not pseudonymize:
+        raise ValueError("seed requires pseudonymize=True")
+    pseudonymizer = Pseudonymizer(seed, email_domain="example.org") if pseudonymize else None
     cassette = Cassette.load(cassette_path, verify_integrity=False)
     initial_leaks = scan_cassette_leaks(cassette, include_url_and_chunks=True)
 
@@ -503,25 +610,43 @@ def scrub_cassette_file(
 
     for entry in cassette.entries:
         if entry.entry_type == "http" and entry.request and entry.response:
-            entry.request.url = sanitize_url(entry.request.url)
-            entry.request.headers = sanitize_headers(entry.request.headers)
-            entry.request.body = _sanitize_json_or_text(entry.request.body)
+            entry.request.url = sanitize_url(entry.request.url, pseudonymizer=pseudonymizer)
+            entry.request.headers = sanitize_headers(
+                entry.request.headers, pseudonymizer=pseudonymizer
+            )
+            entry.request.body = _sanitize_json_or_text(
+                entry.request.body, pseudonymizer=pseudonymizer
+            )
 
-            entry.response.headers = sanitize_headers(entry.response.headers)
-            entry.response.body = _sanitize_json_or_text(entry.response.body)
+            entry.response.headers = sanitize_headers(
+                entry.response.headers, pseudonymizer=pseudonymizer
+            )
+            entry.response.body = _sanitize_json_or_text(
+                entry.response.body, pseudonymizer=pseudonymizer
+            )
 
             if entry.response.chunks:
-                entry.response.chunks = sanitize_chunks(entry.response.chunks)
+                entry.response.chunks = sanitize_chunks(
+                    entry.response.chunks, pseudonymizer=pseudonymizer
+                )
             scrubbed_count += 1
         elif entry.entry_type in ("side_effect", "tool"):
             if entry.side_effect_args:
-                entry.side_effect_args = sanitize_payload(entry.side_effect_args)
+                entry.side_effect_args = sanitize_payload(
+                    entry.side_effect_args, pseudonymizer=pseudonymizer
+                )
             if entry.side_effect_kwargs:
-                entry.side_effect_kwargs = sanitize_payload(entry.side_effect_kwargs)
+                entry.side_effect_kwargs = sanitize_payload(
+                    entry.side_effect_kwargs, pseudonymizer=pseudonymizer
+                )
             if entry.side_effect_result:
-                entry.side_effect_result = sanitize_payload(entry.side_effect_result)
+                entry.side_effect_result = sanitize_payload(
+                    entry.side_effect_result, pseudonymizer=pseudonymizer
+                )
             if entry.side_effect_exception:
-                entry.side_effect_exception = sanitize_string(entry.side_effect_exception)
+                entry.side_effect_exception = sanitize_string(
+                    entry.side_effect_exception, pseudonymizer=pseudonymizer
+                )
             scrubbed_count += 1
 
         entry.prev_hash = expected_prev
@@ -675,11 +800,11 @@ def scaffold_pytest_regression_code(
 
     code = (
         "import rerunner\n\n\n"
-        f'@rerunner.replay("{cassette_str}")\n'
         f"def {clean_name}() -> None:\n"
         '    """Deterministic regression test generated from recorded cassette."""\n'
-        "    # Replace the body below with your agent entry point call\n"
-        '    raise NotImplementedError("Invoke your agent workflow here")\n'
+        f'    with rerunner.replay("{cassette_str}"):\n'
+        "        # Replace the body below with your agent entry point call\n"
+        '        raise NotImplementedError("Invoke your agent workflow here")\n'
     )
     if mode != "replay":
         code = (
@@ -770,4 +895,87 @@ def merge_cassettes(
         "merged_steps": step_num,
         "deduplicated_removed": deduplicated_removed,
         "head_hash": expected_prev,
+    }
+
+
+def _save_resigned_entries(entries: list[CassetteEntry], output_path: Path | str) -> str:
+    """Re-number, re-sign SHA-256 chain, and save entries into a cassette file."""
+    out = Cassette(output_path)
+    expected_prev = "GENESIS"
+    for step_num, entry in enumerate(entries, start=1):
+        copied = entry.model_copy(deep=True)
+        copied.step = step_num
+        copied.prev_hash = expected_prev
+        copied.entry_hash = compute_entry_hash(copied, expected_prev)
+        expected_prev = copied.entry_hash
+        out.entries.append(copied)
+    out._last_hash = expected_prev
+    out._step_counter = len(out.entries)
+    out.save(output_path)
+    return expected_prev
+
+
+def filter_cassette(
+    input_path: Path | str,
+    output_path: Path | str,
+    *,
+    model: str | None = None,
+    status_code: int | None = None,
+    entry_type: str | None = None,
+) -> dict[str, Any]:
+    """Filter cassette entries by model, HTTP status code, or entry type and re-sign."""
+    loaded = Cassette.load(input_path, verify_integrity=False)
+    matched: list[CassetteEntry] = []
+    for entry in loaded.entries:
+        if entry_type is not None and entry.entry_type.lower() != entry_type.strip().lower():
+            continue
+        if status_code is not None and (
+            not entry.response or entry.response.status_code != status_code
+        ):
+            continue
+        if model is not None:
+            info = extract_entry_info(entry)
+            target = str(info.get("target", ""))
+            req_body = entry.request.body if entry.request else ""
+            if model.lower() not in target.lower() and model.lower() not in req_body.lower():
+                continue
+        matched.append(entry)
+
+    head_hash = _save_resigned_entries(matched, output_path)
+    return {
+        "output_path": str(output_path),
+        "input_steps": len(loaded.entries),
+        "matched_steps": len(matched),
+        "head_hash": head_hash,
+    }
+
+
+def split_cassette(
+    input_path: Path | str,
+    output_dir: Path | str,
+    *,
+    chunk_size: int = 50,
+    prefix: str = "part",
+) -> dict[str, Any]:
+    """Split a large cassette into fixed-size, SHA-256 re-signed shard cassettes."""
+    if chunk_size < 1:
+        raise ValueError("chunk_size must be >= 1")
+    loaded = Cassette.load(input_path, verify_integrity=False)
+    out_dir = Path(output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    output_files: list[str] = []
+    if not loaded.entries:
+        return {"output_files": output_files, "total_steps": 0, "chunks": 0}
+
+    for idx, start in enumerate(range(0, len(loaded.entries), chunk_size), start=1):
+        chunk = loaded.entries[start : start + chunk_size]
+        part_path = out_dir / f"{prefix}_{idx:03d}.jsonl"
+        _save_resigned_entries(chunk, part_path)
+        output_files.append(str(part_path))
+
+    return {
+        "output_files": output_files,
+        "total_steps": len(loaded.entries),
+        "chunks": len(output_files),
     }

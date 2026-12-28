@@ -1,5 +1,150 @@
 # Changelog
 
+## [0.3.17](https://github.com/aakash1552005/rerunner/compare/v0.3.16...v0.3.17) (2026-12-26)
+
+
+### Features
+
+* **cli:** emit SARIF for rerunner doctor cassette audits ([#262](https://github.com/aakash1552005/rerunner/issues/262)) ([fe31b76](https://github.com/aakash1552005/rerunner/commit/fe31b76ba111961cba32de3c03c06c6dc68d9cd7))
+* **cli:** report cassette health and usage across directories ([#264](https://github.com/aakash1552005/rerunner/issues/264)) ([2f6be44](https://github.com/aakash1552005/rerunner/commit/2f6be44d66932737bbea2d0f71730aa0f0b14ecc))
+* **eval:** export chat interactions to a Hugging Face Dataset ([#268](https://github.com/aakash1552005/rerunner/issues/268)) ([7be1214](https://github.com/aakash1552005/rerunner/commit/7be1214819e96a46abef42417144ef048aa7c24d))
+* **integrations:** record and replay Mistral chat with the Python SDK ([#265](https://github.com/aakash1552005/rerunner/issues/265)) ([fde456b](https://github.com/aakash1552005/rerunner/commit/fde456b524544422987d52091d463083d6171991))
+* **integrations:** record and replay Ollama clients and NDJSON streams ([#263](https://github.com/aakash1552005/rerunner/issues/263)) ([d3dcec4](https://github.com/aakash1552005/rerunner/commit/d3dcec48d6691c483d2c661d20dcc739ca7cb222))
+* **reports:** search trace payloads and compare token usage offline ([#267](https://github.com/aakash1552005/rerunner/issues/267)) ([a0f7009](https://github.com/aakash1552005/rerunner/commit/a0f700976a1acdf1c3c528c0f27fd0854970538b))
+
+
+### Bug Fixes
+
+* **stats:** include prompt cache writes and reads in cost estimates ([#270](https://github.com/aakash1552005/rerunner/issues/270)) ([0081715](https://github.com/aakash1552005/rerunner/commit/0081715e50af9bfcdb2ed473b890236243bbd4ca))
+
+## [0.3.16](https://github.com/aakash1552005/rerunner/compare/v0.3.15...v0.3.16) (2026-12-22)
+
+
+### Features
+
+* **otel:** export measured tool latency and GenAI usage over OTLP/HTTP ([#253](https://github.com/aakash1552005/rerunner/issues/253)) ([2455e33](https://github.com/aakash1552005/rerunner/commit/2455e330f097fbd256b719e103e1e83bc4b8cb5b))
+* **proxy:** add --har export option to RerunnerProxyServer and CLI ([#255](https://github.com/aakash1552005/rerunner/issues/255)) ([83f2b0b](https://github.com/aakash1552005/rerunner/commit/83f2b0b8a61ebb6d329bf1dc5c57bfa61c32282a))
+* **sanitizer:** support custom patterns in pyproject.toml and rerunner.toml ([#251](https://github.com/aakash1552005/rerunner/issues/251)) ([5ca3a29](https://github.com/aakash1552005/rerunner/commit/5ca3a293095b0b4f98d9c60f16bea9fe830dd2ee))
+
+
+### Bug Fixes
+
+* **patchers:** preserve request options in requests and aiohttp patchers and add unit tests ([#246](https://github.com/aakash1552005/rerunner/issues/246)) ([41cbce1](https://github.com/aakash1552005/rerunner/commit/41cbce18cbb8ec08188398f286c478eb8fab7812))
+* **side-effects:** match sanitized arguments and redact recorded tool errors ([#248](https://github.com/aakash1552005/rerunner/issues/248)) ([6a1a1bd](https://github.com/aakash1552005/rerunner/commit/6a1a1bda128891a3d84434ff15b1cce13b2e1bab))
+
+
+### Performance Improvements
+
+* **storage:** stream compressed cassettes through incremental JSONL parsing ([#252](https://github.com/aakash1552005/rerunner/issues/252)) ([641edf7](https://github.com/aakash1552005/rerunner/commit/641edf7eba5ca7ac505fea3e6159d65abba5af6a))
+
+## [0.3.15](https://github.com/aakash1552005/rerunner/compare/v0.3.14...v0.3.15) (2026-12-20)
+
+
+### Bug Fixes
+
+* **cli:** let verify check every cassette in a directory ([#240](https://github.com/aakash1552005/rerunner/issues/240)) ([150953d](https://github.com/aakash1552005/rerunner/commit/150953d06e0aae69da8829662fcf1e621c05eafd))
+* **cli:** verify integrity, report real PII status, and escape markup in rerunner tui ([#245](https://github.com/aakash1552005/rerunner/issues/245)) ([5631269](https://github.com/aakash1552005/rerunner/commit/56312695b29099943a1115f29fd1f4f8d4512fed))
+* **mcp:** replay through the fork step and sanitize recorded tool calls ([#244](https://github.com/aakash1552005/rerunner/issues/244)) ([1b72eae](https://github.com/aakash1552005/rerunner/commit/1b72eae90adef3677168a72f8fe30b0df10c6bec))
+* **sanitizer:** redact URL credentials and sensitive fields on replay ([#242](https://github.com/aakash1552005/rerunner/issues/242)) ([ced8e0b](https://github.com/aakash1552005/rerunner/commit/ced8e0bcc75e833b395807c665153bd5da9579fb))
+* **side-effects:** restore replay state after nested cassette sessions ([#241](https://github.com/aakash1552005/rerunner/issues/241)) ([ae05bad](https://github.com/aakash1552005/rerunner/commit/ae05badd5c607ee32c5693f092391d64c57517db))
+* **transport:** preserve non-UTF-8 bodies in buffered HTTP recordings ([#243](https://github.com/aakash1552005/rerunner/issues/243)) ([5a653ff](https://github.com/aakash1552005/rerunner/commit/5a653ff8e3066510fa65bf0f18beccdafe0bcce7))
+
+## [0.3.14](https://github.com/aakash1552005/rerunner/compare/v0.3.13...v0.3.14) (2026-12-19)
+
+
+### Bug Fixes
+
+* **examples:** replay the agent flight and Anthropic stream from disk ([#238](https://github.com/aakash1552005/rerunner/issues/238)) ([6c92507](https://github.com/aakash1552005/rerunner/commit/6c925076b52dbf052c459c669b364b9050eeaf07))
+* **integrations:** clear proxy mounts and handle timeout=None in wrap_openai ([#235](https://github.com/aakash1552005/rerunner/issues/235)) ([bed1b0d](https://github.com/aakash1552005/rerunner/commit/bed1b0d8c8f3737eb4e2d67e741d06554531f34e))
+
+
+### Documentation
+
+* fix nonexistent CLI and pytest flags in docs ([#237](https://github.com/aakash1552005/rerunner/issues/237)) ([79b48f8](https://github.com/aakash1552005/rerunner/commit/79b48f88db70dd000fb44fd90f323154ec3d7a04))
+
+## [0.3.13](https://github.com/aakash1552005/rerunner/compare/v0.3.12...v0.3.13) (2026-12-18)
+
+
+### Bug Fixes
+
+* **eval:** slice HuggingFace context by last user message index ([#231](https://github.com/aakash1552005/rerunner/issues/231)) ([078c9e5](https://github.com/aakash1552005/rerunner/commit/078c9e543e4c25b238373060df07f6aed16822f6))
+* **packaging:** derive __version__ from metadata and pyproject.toml ([#233](https://github.com/aakash1552005/rerunner/issues/233)) ([b1a6149](https://github.com/aakash1552005/rerunner/commit/b1a61493fefa5d80af1cc9647ca2be44cd616e7c))
+* **scaffold:** emit with rerunner.replay() context manager instead of decorator ([#232](https://github.com/aakash1552005/rerunner/issues/232)) ([26b801a](https://github.com/aakash1552005/rerunner/commit/26b801a92e530651ca08e7a8e296a5cec980debb))
+
+## [0.3.12](https://github.com/aakash1552005/rerunner/compare/v0.3.11...v0.3.12) (2026-12-15)
+
+
+### Documentation
+
+* **examples:** add visual Before vs After live demo and README guide ([f2ba7db](https://github.com/aakash1552005/rerunner/commit/f2ba7dba8d94d62962a4849874db685a4ab1997a))
+
+## [0.3.11](https://github.com/aakash1552005/rerunner/compare/v0.3.10...v0.3.11) (2026-12-15)
+
+
+### Bug Fixes
+
+* record and replay the official Gemini SDK client offline ([#189](https://github.com/aakash1552005/rerunner/issues/189)) ([54b0376](https://github.com/aakash1552005/rerunner/commit/54b0376747baa68cf1373922230e2b36d4a2e99a))
+
+## [0.3.10](https://github.com/aakash1552005/rerunner/compare/v0.3.9...v0.3.10) (2026-12-13)
+
+
+### Features
+
+* **cli:** add --watch mode to rerunner doctor ([#194](https://github.com/aakash1552005/rerunner/issues/194)) ([769c919](https://github.com/aakash1552005/rerunner/commit/769c91930431387d1378955a56911653582d6712))
+* **cli:** add filter and split commands for large cassettes ([#209](https://github.com/aakash1552005/rerunner/issues/209)) ([9eb7a53](https://github.com/aakash1552005/rerunner/commit/9eb7a53bd12eb313f1b5be284a6e07c999862810))
+* **cli:** add shell completion script generator for bash, zsh, fish, and powershell ([#193](https://github.com/aakash1552005/rerunner/issues/193)) ([c856815](https://github.com/aakash1552005/rerunner/commit/c85681537817af1f5cee077fa6373bbec0d26165))
+* **cli:** add table, json and csv output to stats ([#197](https://github.com/aakash1552005/rerunner/issues/197)) ([#206](https://github.com/aakash1552005/rerunner/issues/206)) ([6e7693f](https://github.com/aakash1552005/rerunner/commit/6e7693f751a1445e211973f88bc543e841e5e317))
+* **fuzz:** add deterministic cassette fault injection and terminal stream aborts ([#190](https://github.com/aakash1552005/rerunner/issues/190)) ([2757129](https://github.com/aakash1552005/rerunner/commit/2757129cab9cc1ccc5a8549146237f4f2e8c6b31))
+* **integrations:** add LlamaIndex record and replay wrappers ([#210](https://github.com/aakash1552005/rerunner/issues/210)) ([389a6b4](https://github.com/aakash1552005/rerunner/commit/389a6b4a189241fbf1f34ad322a769a26f1c881f))
+* **pytest:** add strict-order cassette replay flag ([#211](https://github.com/aakash1552005/rerunner/issues/211)) ([a34f2c4](https://github.com/aakash1552005/rerunner/commit/a34f2c4e88963642c1535b54235491e7566bcdbb))
+
+
+### Bug Fixes
+
+* **ci:** replace Bandit B101 asserts in llamaindex and set COLUMNS=200 in stats test ([#212](https://github.com/aakash1552005/rerunner/issues/212)) ([c99c9b7](https://github.com/aakash1552005/rerunner/commit/c99c9b7d9ae0bfe01380fb7f220e216cd6bd4f38))
+* **ci:** replace pull_request_target github-script in pr-readiness workflow ([#205](https://github.com/aakash1552005/rerunner/issues/205)) ([4e5eaec](https://github.com/aakash1552005/rerunner/commit/4e5eaecc0f113a8e34c827a21e8f49acdbb3d295))
+
+
+### Documentation
+
+* add CI caching and cassette migration guide ([#208](https://github.com/aakash1552005/rerunner/issues/208)) ([5dff782](https://github.com/aakash1552005/rerunner/commit/5dff7824e6486a56dc4bd6edeb1b25975fb5668e))
+
+## [0.3.9](https://github.com/aakash1552005/rerunner/compare/v0.3.8...v0.3.9) (2026-12-04)
+
+
+### Features
+
+* **openai:** support Responses API streaming token accounting ([#187](https://github.com/aakash1552005/rerunner/issues/187)) ([dffbdf7](https://github.com/aakash1552005/rerunner/commit/dffbdf7873f7085151fea8f7863dbb66f33c6ad1))
+
+## [0.3.8](https://github.com/aakash1552005/rerunner/compare/v0.3.7...v0.3.8) (2026-12-03)
+
+
+### Features
+
+* **cli:** color added and removed cassette steps ([#185](https://github.com/aakash1552005/rerunner/issues/185)) ([ac2127f](https://github.com/aakash1552005/rerunner/commit/ac2127fe48bfc61844fdcd3c0e93945d60a25480)), closes [#171](https://github.com/aakash1552005/rerunner/issues/171)
+* **eval:** generate concurrent synthetic HTTP replay workloads ([#184](https://github.com/aakash1552005/rerunner/issues/184)) ([08778d7](https://github.com/aakash1552005/rerunner/commit/08778d7550c455323914fee85a74dfa402c103f7))
+
+## [0.3.7](https://github.com/aakash1552005/rerunner/compare/v0.3.6...v0.3.7) (2026-12-02)
+
+
+### Features
+
+* **ci:** detect recorded cost regressions ([#180](https://github.com/aakash1552005/rerunner/issues/180)) ([806ac43](https://github.com/aakash1552005/rerunner/commit/806ac43df7d246d287ffa30b66b24192a04e30e3))
+
+## [0.3.6](https://github.com/aakash1552005/rerunner/compare/v0.3.5...v0.3.6) (2026-11-27)
+
+
+### Features
+
+* **cli:** support deterministic cassette pseudonymization ([#98](https://github.com/aakash1552005/rerunner/issues/98)) ([#145](https://github.com/aakash1552005/rerunner/issues/145)) ([12bb9d5](https://github.com/aakash1552005/rerunner/commit/12bb9d57bdde5803c968a963f2acaa2a6a4ac531))
+
+## [0.3.5](https://github.com/aakash1552005/rerunner/compare/v0.3.4...v0.3.5) (2026-11-20)
+
+
+### Features
+
+* **ci:** Automated Cost & Latency Savings Reporter for GitHub Actions Summary ([#132](https://github.com/aakash1552005/rerunner/issues/132)) ([#143](https://github.com/aakash1552005/rerunner/issues/143)) ([e79d77e](https://github.com/aakash1552005/rerunner/commit/e79d77e8bc427a8da415d40a4fcdd31bf154a290))
+
 ## [0.3.4](https://github.com/aakash1552005/rerunner/compare/v0.3.3...v0.3.4) (2026-11-16)
 
 

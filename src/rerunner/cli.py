@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import csv
 import json
 import os
 import sys
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 import typer
@@ -19,20 +21,31 @@ from rerunner.cassette_ops import (
     extract_entry_info,
     extract_model_from_bodies,
     extract_tokens_from_body,
+    filter_cassette,
     merge_cassettes,
     scrub_cassette_file,
+    split_cassette,
     verify_cassette_report,
 )
 from rerunner.config import DEFAULT_CASSETTE_DIR, config_cassette_dir
+from rerunner.fuzz import FaultStrategy, fuzz_cassette
 from rerunner.integrity import (
     compute_merkle_root,
     generate_ed25519_keypair,
     sign_merkle_root_ed25519,
     verify_merkle_root_ed25519,
 )
+from rerunner.load_gen import MAX_CONCURRENCY, generate_load
 from rerunner.mcp_server import serve_stdio
 from rerunner.proxy_server import RerunnerProxyServer
-from rerunner.reports import export_cost_html_report, export_trace_html_report
+from rerunner.reports import (
+    collect_stats,
+    compare_cost_regression,
+    doctor_sarif,
+    export_cost_html_report,
+    export_trace_html_report,
+    generate_savings_markdown,
+)
 from rerunner.setup_wizard import configure_clients
 
 _extract_detailed_tokens_from_body = extract_detailed_tokens_from_body
@@ -50,12 +63,9 @@ console = Console()
 
 def version_callback(value: bool) -> None:
     if value:
-        try:
-            import importlib.metadata
+        from rerunner._version import get_version
 
-            ver = importlib.metadata.version("rerunner")
-        except Exception:
-            ver = "0.2.1"
+        ver = get_version()
         console.print(f"[bold cyan]rerunner[/] version [bold green]{ver}[/]")
         raise typer.Exit()
 
@@ -189,14 +199,37 @@ def inspect(
 
 @app.command()
 def verify(
-    cassette_path: Path = typer.Argument(..., help="Path to the .jsonl cassette file"),
+    cassette_path: Path = typer.Argument(
+        ..., help="Path to a cassette file, or a directory of cassettes"
+    ),
     strict_security: bool = typer.Option(
         True,
         "--strict/--no-strict",
         help="Fail with exit code 1 if unredacted API keys or PII are found.",
     ),
 ) -> None:
-    """Verify cryptographic integrity, scan for leaked API keys/PII, and display savings summary."""
+    """Verify cryptographic integrity, scan for leaked API keys/PII, and display savings summary.
+
+    When given a directory, every cassette inside it (recursively) is verified; the
+    command exits with code 1 on the first failing cassette.
+    """
+    if cassette_path.is_dir():
+        cassette_files: list[Path] = []
+        for ext in ("*.zst", "*.gz", "*.jsonl", "*.json"):
+            cassette_files.extend(cassette_path.glob(f"**/{ext}"))
+        cassette_files = sorted(dict.fromkeys(cassette_files))
+        if not cassette_files:
+            console.print(f"[bold red]Error:[/] No cassette files found in {cassette_path}")
+            sys.exit(1)
+        for cassette_file in cassette_files:
+            console.print(f"[bold]Verifying {cassette_file}[/]")
+            _verify_single_cassette(cassette_file, strict_security)
+        return
+    _verify_single_cassette(cassette_path, strict_security)
+
+
+def _verify_single_cassette(cassette_path: Path, strict_security: bool) -> None:
+    """Verify one cassette file and print its integrity, security, and savings report."""
     try:
         report = verify_cassette_report(cassette_path, strict_security=strict_security)
     except Exception as exc:
@@ -256,7 +289,7 @@ def diff(
         help="Exit with code 1 if structural drift is detected between the cassettes.",
     ),
 ) -> None:
-    """Compare two cassettes step-by-step and highlight drift in calls, prompts, and tokens."""
+    """Compare cassettes and highlight added steps in green and removed steps in red."""
     try:
         report = diff_cassettes_report(cassette_a, cassette_b)
     except Exception as exc:
@@ -277,8 +310,13 @@ def diff(
         target2 = (
             f"{step['b_target']} [{step['b_status']}]" if step["b_target"] else "[red]<Missing>[/]"
         )
+        if step["b_target"] is None:
+            target1 = f"[red]{target1}[/]"
+        drift_color = "green" if step["a_target"] is None else "red"
         drift_badge = (
-            f"[red]{', '.join(step['reasons'])}[/]" if step["drift"] else "[green]MATCH[/]"
+            f"[{drift_color}]{', '.join(step['reasons'])}[/]"
+            if step["drift"]
+            else "[green]MATCH[/]"
         )
         table.add_row(str(step["index"]), step["type"], target1, target2, drift_badge)
 
@@ -310,50 +348,77 @@ def diff(
 
 @app.command()
 def stats(
-    cassette_path: Path = typer.Argument(..., help="Path to the .jsonl cassette file"),
+    cassette_path: Path = typer.Argument(
+        ..., help="Local cassette file or directory to scan recursively"
+    ),
     json_output: bool = typer.Option(
         False,
         "--json",
         "-j",
         help="Output cassette statistics as JSON to stdout.",
     ),
+    output_format: str = typer.Option(
+        "table",
+        "--format",
+        "-f",
+        help="Output format: table, json or csv.",
+        case_sensitive=False,
+    ),
 ) -> None:
-    """Calculate token savings, latency savings, and cost reductions achieved by replaying."""
+    """Summarize cassette health, token usage, estimated cost, storage and latency."""
+    fmt = "json" if json_output else output_format.lower()
+    if fmt not in ("table", "json", "csv"):
+        raise typer.BadParameter("must be one of: table, json, csv", param_hint="--format")
     try:
-        cassette = Cassette.load(cassette_path, verify_integrity=False)
-    except Exception as exc:
-        console.print(f"[bold red]Error loading cassette:[/] {exc}")
-        sys.exit(1)
+        data = collect_stats(cassette_path)
+    except (OSError, ValueError) as exc:
+        typer.echo(f"Error loading cassette: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
 
-    total_chars = 0
-    http_steps = 0
-    side_effect_steps = 0
+    if fmt == "json":
+        typer.echo(json.dumps(data, indent=2, default=str))
+        return
 
-    for entry in cassette.entries:
-        if entry.entry_type == "http" and entry.request and entry.response:
-            http_steps += 1
-            total_chars += len(entry.request.body) + len(entry.response.body)
-        elif entry.entry_type == "side_effect":
-            side_effect_steps += 1
-
-    est_tokens = max(1, total_chars // 4)
-    # Estimate based on blend of Claude 3.5 Sonnet / GPT-4o pricing (~$10/M tokens)
-    est_dollars_saved = (est_tokens / 1_000_000) * 10.0
-    # Average live LLM network call takes ~1.8 seconds vs 0.001s replay
-    time_saved_seconds = http_steps * 1.8
-
-    if json_output:
-        data = {
-            "cassette": str(cassette_path),
-            "total_steps": len(cassette.entries),
-            "http_steps": http_steps,
-            "side_effect_steps": side_effect_steps,
-            "estimated_tokens_saved": est_tokens,
-            "estimated_cost_saved_usd": round(est_dollars_saved, 4),
-            "estimated_time_saved_seconds": round(time_saved_seconds, 2),
-            "metadata": cassette.metadata.model_dump() if cassette.metadata else None,
-        }
-        typer.echo(json.dumps(data, indent=2))
+    if fmt == "csv":
+        writer = csv.writer(sys.stdout, lineterminator="\n")
+        writer.writerow(
+            [
+                "model",
+                "calls",
+                "prompt_tokens",
+                "completion_tokens",
+                "total_tokens",
+                "estimated_cost_usd",
+                "p50_ms",
+                "p95_ms",
+            ]
+        )
+        for row in data["models"]:
+            writer.writerow(
+                [
+                    row["model"],
+                    row["calls"],
+                    row["prompt_tokens"],
+                    row["completion_tokens"],
+                    row["total_tokens"],
+                    row["estimated_cost_usd"],
+                    "" if row["p50_ms"] is None else row["p50_ms"],
+                    "" if row["p95_ms"] is None else row["p95_ms"],
+                ]
+            )
+        latency = data["latency_ms"]
+        writer.writerow(
+            [
+                "TOTAL",
+                data["calls"],
+                data["prompt_tokens"],
+                data["completion_tokens"],
+                data["total_tokens"],
+                data["estimated_cost_usd"],
+                "" if latency["p50"] is None else latency["p50"],
+                "" if latency["p95"] is None else latency["p95"],
+            ]
+        )
         return
 
     stats_table = Table(
@@ -362,14 +427,69 @@ def stats(
     stats_table.add_column("Metric", style="cyan")
     stats_table.add_column("Value", style="bold yellow")
 
-    stats_table.add_row("Total Recorded Steps", str(len(cassette.entries)))
-    stats_table.add_row("HTTP LLM Calls Avoided", str(http_steps))
-    stats_table.add_row("Side-Effects Safely Stubbed", str(side_effect_steps))
-    stats_table.add_row("Estimated Tokens Saved", f"{est_tokens:,}")
-    stats_table.add_row("Estimated API Cost Saved (per test run)", f"${est_dollars_saved:.4f}")
-    stats_table.add_row("CI Pipeline Time Saved (per test run)", f"{time_saved_seconds:.1f}s")
-
+    stats_table.add_row("Cassettes", str(data["cassettes"]))
+    stats_table.add_row("Tool steps / MCP subset", f"{data['tool_steps']} / {data['mcp_steps']}")
+    stats_table.add_row(
+        "HTTP statuses",
+        ", ".join(f"{code}: {count}" for code, count in data["status_codes"].items()) or "-",
+    )
+    groups = data["status_groups"]
+    stats_table.add_row("2xx / 429 / 5xx", f"{groups['2xx']} / {groups['429']} / {groups['5xx']}")
+    stats_table.add_row("Timeouts / stream aborts", f"{data['timeouts']} / {data['stream_aborts']}")
+    storage = data["storage"]
+    stats_table.add_row(
+        "Bytes on disk / uncompressed",
+        f"{storage['on_disk_bytes']:,} / {storage['uncompressed_bytes']:,}",
+    )
+    stats_table.add_row("Compression ratio", f"{storage['compression_ratio']:.2f}x")
+    stats_table.add_row("Total Recorded Steps", str(data["total_steps"]))
+    stats_table.add_row("HTTP LLM Calls", str(data["calls"]))
+    stats_table.add_row("Side-Effects Safely Stubbed", str(data["side_effect_steps"]))
+    stats_table.add_row(
+        "Prompt / Completion Tokens",
+        f"{data['prompt_tokens']:,} / {data['completion_tokens']:,}",
+    )
+    stats_table.add_row("Estimated API Cost", f"${data['estimated_cost_usd']:.4f}")
+    latency = data["latency_ms"]
+    p50_text = "-" if latency["p50"] is None else f"{latency['p50']:.1f}"
+    p95_text = "-" if latency["p95"] is None else f"{latency['p95']:.1f}"
+    stats_table.add_row("Latency p50 / p95", f"{p50_text} / {p95_text} ms")
+    stats_table.add_row("Estimated Tokens Saved", f"{data['estimated_tokens_saved']:,}")
+    stats_table.add_row(
+        "Estimated API Cost Saved (per test run)", f"${data['estimated_cost_saved_usd']:.4f}"
+    )
+    stats_table.add_row(
+        "CI Pipeline Time Saved (per test run)", f"{data['estimated_time_saved_seconds']:.1f}s"
+    )
     console.print(stats_table)
+
+    if data["provider_models"]:
+        model_table = Table(
+            title="Usage by provider and model", show_header=True, header_style="bold cyan"
+        )
+        for column in (
+            "Provider",
+            "Model",
+            "Calls",
+            "Prompt",
+            "Completion",
+            "Cost (USD)",
+            "p50 ms",
+            "p95 ms",
+        ):
+            model_table.add_column(column)
+        for row in data["provider_models"]:
+            model_table.add_row(
+                row["provider"],
+                row["model"],
+                str(row["calls"]),
+                f"{row['prompt_tokens']:,}",
+                f"{row['completion_tokens']:,}",
+                f"{row['estimated_cost_usd']:.6f}",
+                "-" if row["p50_ms"] is None else f"{row['p50_ms']:.1f}",
+                "-" if row["p95_ms"] is None else f"{row['p95_ms']:.1f}",
+            )
+        console.print(model_table)
 
 
 @app.command()
@@ -410,6 +530,53 @@ def play(
                     border_style="magenta",
                 )
             )
+
+
+@app.command(name="load-gen")
+def load_gen(
+    cassette_path: Path = typer.Argument(..., help="Local cassette file to replay."),
+    concurrency: int = typer.Option(
+        1, "--concurrency", min=1, max=MAX_CONCURRENCY, help="Concurrent sessions."
+    ),
+    timeout: float = typer.Option(10.0, "--timeout", help="Socket I/O timeout in seconds."),
+    json_output: bool = typer.Option(False, "--json", help="Emit machine-readable metrics."),
+) -> None:
+    """Stress-test local mock HTTP servers with concurrent recorded sessions."""
+    try:
+        report = generate_load(cassette_path, concurrency=concurrency, timeout=timeout)
+    except Exception as exc:
+        typer.echo(f"Load generation failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    metrics = asdict(report)
+    if json_output:
+        typer.echo(json.dumps(metrics))
+    else:
+        table = Table(title="Local replay load test")
+        table.add_column("Metric")
+        table.add_column("Value", justify="right")
+        for key, value in metrics.items():
+            table.add_row(key, f"{value:.3f}" if isinstance(value, float) else str(value))
+        console.print(table)
+    if report.failed:
+        raise typer.Exit(code=1)
+
+
+@app.command()
+def fuzz(
+    cassette_path: Path = typer.Argument(..., help="Local sanitized cassette."),
+    output_path: Path = typer.Option(..., "--output", "-o", help="New cassette path."),
+    strategy: FaultStrategy = typer.Option(..., "--strategy"),
+    rate: float = typer.Option(1.0, "--rate", help="Probability per eligible response (0-1)."),
+    seed: int = typer.Option(42, "--seed", help="Deterministic selection seed."),
+) -> None:
+    """Create an offline fault-injected variant without modifying the input."""
+    try:
+        report = fuzz_cassette(cassette_path, output_path, strategy=strategy, rate=rate, seed=seed)
+    except Exception as exc:
+        typer.echo(f"Fault injection failed: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+    typer.echo(json.dumps(asdict(report)))
 
 
 @app.command(name="export-otel")
@@ -458,26 +625,34 @@ def export_eval(
         None,
         "--output",
         "-o",
-        help="Destination path for exported JSONL file. Defaults to <cassette>.eval.jsonl",
+        help="Destination path for exported file. Defaults to <cassette>.eval.jsonl (or .promptfoo.yaml / .deepeval.json)",
     ),
     format_type: str = typer.Option(
         "openai",
         "--format",
         "-f",
-        help="Evaluation dataset format: 'openai' (chat jsonl), 'sharegpt', or 'huggingface' (alpaca)",
+        help="Evaluation dataset format: 'openai', 'sharegpt', 'huggingface', 'promptfoo', or 'deepeval'",
     ),
 ) -> None:
     """Export recorded conversations from cassettes into LLM fine-tuning and evaluation datasets."""
     from rerunner.eval_exporter import export_cassette_to_eval_format
 
+    supported_formats = ("openai", "sharegpt", "huggingface", "promptfoo", "deepeval")
+    default_suffixes = {
+        "promptfoo": ".promptfoo.yaml",
+        "deepeval": ".deepeval.json",
+    }
+
     try:
-        if format_type not in ("openai", "sharegpt", "huggingface"):
+        if format_type not in supported_formats:
             console.print(
-                f"[bold red]Unsupported format '[/]{format_type}[bold red]'. Must be 'openai', 'sharegpt', or 'huggingface'.[/]"
+                f"[bold red]Unsupported format '[/]{format_type}[bold red]'. Must be 'openai', 'sharegpt', 'huggingface', 'promptfoo', or 'deepeval'.[/]"
             )
             raise typer.Exit(code=1)
 
-        target = output_path or cassette_path.with_suffix(".eval.jsonl")
+        target = output_path or cassette_path.with_suffix(
+            default_suffixes.get(format_type, ".eval.jsonl")
+        )
         result = export_cassette_to_eval_format(cassette_path, target, format_type=format_type)  # type: ignore[arg-type]
 
         console.print(
@@ -486,30 +661,32 @@ def export_eval(
                 f"[bold cyan]Source:[/] {cassette_path}\n"
                 f"[bold cyan]Destination:[/] {target}\n"
                 f"[bold cyan]Total Records:[/] {result['exported_records']}\n"
-                f"[dim]Ready for fine-tuning, OpenAI evals, or Hugging Face dataset loading.[/]",
+                f"[dim]Ready for fine-tuning, OpenAI evals, Promptfoo, DeepEval, or Hugging Face dataset loading.[/]",
                 title="🎯 LLM Eval & Fine-Tuning Export",
                 border_style="green",
             )
         )
+    except typer.Exit:
+        raise
     except Exception as exc:
         console.print(f"[bold red]Error exporting eval dataset:[/] {exc}")
         sys.exit(1)
 
 
-@app.command()
-def doctor(
-    cassette_paths: list[Path] | None = typer.Argument(
-        None, help="Optional cassette files to audit for integrity and unredacted secrets."
-    ),
-    summary_only: bool = typer.Option(
-        False,
-        "--summary-only",
-        "-s",
-        help="Print only aggregate cassette verification results.",
-    ),
-) -> None:
-    """Diagnose the environment, or audit supplied cassettes for integrity and secrets."""
-    if summary_only and cassette_paths:
+def _snapshot_cassette_mtimes(paths: list[Path]) -> dict[Path, float]:
+    """Return a mapping of existing cassette paths to their modification times."""
+    snapshot: dict[Path, float] = {}
+    for p in paths:
+        try:
+            snapshot[p] = p.stat().st_mtime
+        except OSError:
+            snapshot[p] = -1.0
+    return snapshot
+
+
+def _run_doctor_audit(cassette_paths: list[Path], summary_only: bool) -> int:
+    """Run doctor cassette audit and return exit code (0 on pass, 1 on failure)."""
+    if summary_only:
         failures = 0
         compromised = 0
         for cassette_path in cassette_paths:
@@ -532,24 +709,105 @@ def doctor(
         summary.add_row("Failed", str(failures))
         summary.add_row("Compromised", str(compromised))
         console.print(summary)
+        return 1 if failures else 0
 
-        if failures:
+    failures = 0
+    for cassette_path in cassette_paths:
+        console.print(f"[bold cyan]Auditing cassette:[/] {cassette_path}")
+        try:
+            verify(cassette_path=cassette_path, strict_security=True)
+        except SystemExit as exc:
+            if exc.code != 0:
+                failures += 1
+    if failures:
+        console.print(f"[bold red]Cassette audit failed for {failures} file(s).[/]")
+        return 1
+    console.print(f"[bold green]Cassette audit passed for {len(cassette_paths)} file(s).[/]")
+    return 0
+
+
+def _watch_doctor(
+    cassette_paths: list[Path],
+    summary_only: bool,
+    interval: float = 1.0,
+    max_polls: int | None = None,
+) -> None:
+    """Watch cassette files for changes and re-run `doctor` audits."""
+    import time
+
+    console.print(
+        f"[bold cyan]Watching {len(cassette_paths)} cassette(s) every {interval:.1f}s "
+        "(Ctrl+C to stop)...[/]"
+    )
+    last_mtimes = _snapshot_cassette_mtimes(cassette_paths)
+    _run_doctor_audit(cassette_paths, summary_only)
+
+    polls = 0
+    try:
+        while max_polls is None or polls < max_polls:
+            time.sleep(interval)
+            polls += 1
+            current_mtimes = _snapshot_cassette_mtimes(cassette_paths)
+            if current_mtimes != last_mtimes:
+                last_mtimes = current_mtimes
+                console.print("[bold yellow]Change detected — re-running cassette audit...[/]")
+                _run_doctor_audit(cassette_paths, summary_only)
+    except KeyboardInterrupt:
+        console.print("[dim]Stopped watching.[/]")
+
+
+@app.command()
+def doctor(
+    cassette_paths: list[Path] | None = typer.Argument(
+        None, help="Optional cassette files to audit for integrity and unredacted secrets."
+    ),
+    summary_only: bool = typer.Option(
+        False,
+        "--summary-only",
+        "-s",
+        help="Print only aggregate cassette verification results.",
+    ),
+    watch: bool = typer.Option(
+        False,
+        "--watch",
+        "-w",
+        help="Watch supplied cassette files and re-run audits on modification.",
+    ),
+    interval: float = typer.Option(
+        1.0,
+        "--interval",
+        help="Polling interval in seconds when --watch is enabled.",
+    ),
+    output_format: str = typer.Option(
+        "table", "--format", "-f", help="Audit output format: table or sarif."
+    ),
+) -> None:
+    """Diagnose the environment, or audit supplied cassettes for integrity and secrets."""
+    fmt = output_format.lower()
+    if fmt not in ("table", "sarif"):
+        raise typer.BadParameter("must be one of: table, sarif", param_hint="--format")
+    if fmt == "sarif":
+        if not cassette_paths or watch or summary_only:
+            raise typer.BadParameter(
+                "sarif requires cassette paths and cannot be used with --watch or --summary-only",
+                param_hint="--format",
+            )
+        log = doctor_sarif(cassette_paths)
+        typer.echo(json.dumps(log))
+        if log["runs"][0]["results"]:
             raise typer.Exit(code=1)
+        return
+    if watch:
+        if not cassette_paths:
+            console.print("[bold red]--watch requires at least one cassette path.[/]")
+            raise typer.Exit(code=1)
+        _watch_doctor(cassette_paths, summary_only=summary_only, interval=interval)
         return
 
     if cassette_paths:
-        failures = 0
-        for cassette_path in cassette_paths:
-            console.print(f"[bold cyan]Auditing cassette:[/] {cassette_path}")
-            try:
-                verify(cassette_path=cassette_path, strict_security=True)
-            except SystemExit as exc:
-                if exc.code != 0:
-                    failures += 1
-        if failures:
-            console.print(f"[bold red]Cassette audit failed for {failures} file(s).[/]")
-            raise typer.Exit(code=1)
-        console.print(f"[bold green]Cassette audit passed for {len(cassette_paths)} file(s).[/]")
+        exit_code = _run_doctor_audit(cassette_paths, summary_only=summary_only)
+        if exit_code:
+            raise typer.Exit(code=exit_code)
         return
 
     table = Table(title="🩺 Rerunner System Diagnostic", show_header=True, header_style="bold cyan")
@@ -641,6 +899,14 @@ def scrub(
         "-o",
         help="Destination path for scrubbed cassette. If omitted, overwrites in-place.",
     ),
+    pseudonymize: bool = typer.Option(
+        False, "--pseudonymize", help="Preserve supported PII formats using synthetic values."
+    ),
+    seed: str | None = typer.Option(
+        None,
+        "--seed",
+        help="Deterministic test seed; prefer RERUNNER_PSEUDONYM_SEED for private seeds.",
+    ),
     dry_run: bool = typer.Option(
         False,
         "--dry-run",
@@ -653,6 +919,8 @@ def scrub(
             cassette_path,
             output_path=output_path,
             dry_run=dry_run,
+            pseudonymize=pseudonymize,
+            seed=seed,
         )
     except Exception as exc:
         console.print(f"[bold red]Error loading cassette:[/] {exc}")
@@ -673,13 +941,19 @@ def scrub(
         )
         return
 
+    leak_label = "Original Leak Categories" if pseudonymize else "Sensitive Leaks Neutralized"
+    note = (
+        "\n[bold yellow]Synthetic PII may still match strict leak scans; review before sharing.[/]"
+        if pseudonymize
+        else ""
+    )
     console.print(
         Panel(
             f"[bold green]✔ Successfully scrubbed and re-signed cassette![/]\n"
             f"[bold cyan]File:[/] {target}\n"
             f"[bold cyan]Steps Scrubbed & Re-hashed:[/] {report['scrubbed_steps']}\n"
-            f"[bold cyan]Sensitive Leaks Neutralized:[/] {len(initial_leaks)}\n"
-            f"[dim]Cryptographic SHA-256 chain updated from GENESIS.[/]",
+            f"[bold cyan]{leak_label}:[/] {len(initial_leaks)}\n"
+            f"[dim]Cryptographic SHA-256 chain updated from GENESIS.[/]{note}",
             title="🧹 Cassette Scrubbed",
             border_style="green",
         )
@@ -702,6 +976,11 @@ def cost(
         False,
         "--ci-summary",
         help="Automatically append markdown report to $GITHUB_STEP_SUMMARY if available.",
+    ),
+    github_summary: bool = typer.Option(
+        False,
+        "--github-summary",
+        help="Format and append ROI savings report to $GITHUB_STEP_SUMMARY.",
     ),
     export_html: Path | None = typer.Option(
         None,
@@ -824,28 +1103,27 @@ def cost(
         )
         console.print(f"[bold green]✔ Standalone HTML savings report exported to:[/] {export_html}")
 
-    if markdown or ci_summary:
-        md = [
-            "### ⚡ Rerunner CI Replay Savings Report",
-            "",
-            "| Metric | Offline Replay | Live API Estimate | Savings / Benefit |",
-            "| :--- | :---: | :---: | :---: |",
-            f"| **Cassette Files Analyzed** | `{len(cassette_files)}` | - | - |",
-            f"| **Total Steps Replayed** | `{total_steps:,}` | `{total_steps:,}` | 100% Deterministic |",
-            f"| **HTTP / Model Calls** | `{total_http:,}` | `{total_http:,}` | Zero network flaky fails |",
-            f"| **External Tool Calls** | `{total_tools:,}` | `{total_tools:,}` | Zero live side effects |",
-            f"| **Tokens Replayed** | `{total_tokens:,}` | `{total_tokens:,}` | **100% Token Savings** |",
-            f"| **Estimated Cost** | **$0.00** | ~${estimated_cost_usd:.4f} | **Saved ~${estimated_cost_usd:.4f}** |",
-            f"| **CI Execution Time** | **< 1s** | ~{latency_sec:.1f}s | **~{latency_sec:.1f}s Faster** |",
-            "",
-            "> *Recorded with cryptographic integrity & PII redaction by [Rerunner](https://github.com/aakash1552005/rerunner)*",
-        ]
-        md_text = "\n".join(md)
-        if markdown:
+    write_ci_summary = ci_summary or github_summary
+    if markdown or write_ci_summary:
+        md_text = generate_savings_markdown(
+            cassette_count=len(cassette_files),
+            total_steps=total_steps,
+            total_http=total_http,
+            total_tools=total_tools,
+            total_tokens=total_tokens,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            cache_creation_tokens=cache_creation_tokens,
+            cache_read_tokens=cache_read_tokens,
+            estimated_cost_usd=estimated_cost_usd,
+            latency_sec=latency_sec,
+            by_model=by_model,
+        )
+        if markdown or (github_summary and not os.environ.get("GITHUB_STEP_SUMMARY")):
             print(md_text)
 
         step_summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
-        if ci_summary and step_summary_path:
+        if write_ci_summary and step_summary_path:
             try:
                 with open(step_summary_path, "a", encoding="utf-8") as f:
                     f.write("\n" + md_text + "\n")
@@ -873,10 +1151,79 @@ def cost(
     console.print(table)
 
 
+@app.command()
+def cost_regression(
+    baseline: Path = typer.Argument(..., help="Directory of trusted baseline cassettes."),
+    candidate: Path = typer.Argument(..., help="Directory of candidate cassettes."),
+    tolerance_pct: float = typer.Option(15.0, help="Maximum allowed increase, in percent."),
+) -> None:
+    """Compare recorded token usage and estimated costs across matched scenarios."""
+    try:
+        report, regression = compare_cost_regression(baseline, candidate, tolerance_pct)
+        summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+        if summary_path:
+            with open(summary_path, "a", encoding="utf-8") as file:
+                file.write("\n" + report + "\n")
+    except (ValueError, OSError, OverflowError) as exc:
+        typer.echo(f"Cost regression comparison unavailable: {exc}", err=True)
+        raise typer.Exit(2) from exc
+    typer.echo(report)
+    if regression:
+        raise typer.Exit(1)
+
+
+@app.command()
+def savings(
+    target_path: Path = typer.Argument(
+        Path("tests/cassettes"),
+        help="Path to a cassette file or directory containing cassettes.",
+    ),
+    markdown: bool = typer.Option(
+        False,
+        "--markdown",
+        "-m",
+        help="Output GitHub Flavored Markdown summary suitable for $GITHUB_STEP_SUMMARY.",
+    ),
+    github_summary: bool = typer.Option(
+        False,
+        "--github-summary",
+        help="Format and append ROI savings report to $GITHUB_STEP_SUMMARY.",
+    ),
+    ci_summary: bool = typer.Option(
+        False,
+        "--ci-summary",
+        help="Automatically append markdown report to $GITHUB_STEP_SUMMARY if available.",
+    ),
+    export_html: Path | None = typer.Option(
+        None,
+        "--export-html",
+        help="Destination path to export standalone HTML token & cost savings report.",
+    ),
+    json_output: bool = typer.Option(
+        False,
+        "--json",
+        "-j",
+        help="Output machine-readable JSON savings report to stdout.",
+    ),
+) -> None:
+    """Calculate token savings, latency avoided, and ROI dollar cost avoided via replay."""
+    cost(
+        target_path=target_path,
+        markdown=markdown,
+        ci_summary=ci_summary,
+        github_summary=github_summary,
+        export_html=export_html,
+        json_output=json_output,
+    )
+
+
 def _render_flight_deck(
     cassette: Cassette,
     cassette_path: Path,
     selected_idx: int = 0,
+    *,
+    integrity_valid: bool | None = None,
+    leaks: list[str] | None = None,
 ) -> Any:
     from rich.layout import Layout
     from rich.tree import Tree
@@ -939,25 +1286,74 @@ def _render_flight_deck(
         detail_table.add_row("Streaming", str(cur_info["streaming"]))
         detail_table.add_row("Tokens", str(cur_info["tokens"] or "-"))
 
-        payload_preview = ""
+        subtitle_text: Text | None = None
+        parts: list[tuple[str, str, str]] = []
         if cur_entry.entry_type == "http" and cur_entry.request and cur_entry.request.body:
-            payload_preview += f"[bold cyan]Request:[/] {cur_entry.request.body[:250]}...\n"
+            parts.append(("Request: ", "bold cyan", str(cur_entry.request.body)))
         if cur_entry.entry_type == "http" and cur_entry.response and cur_entry.response.body:
-            payload_preview += f"[bold green]Response:[/] {cur_entry.response.body[:250]}..."
+            parts.append(("Response: ", "bold green", str(cur_entry.response.body)))
+        if parts:
+            subtitle_text = Text()
+            remaining = 120
+            for idx_part, (label, style, body) in enumerate(parts):
+                if remaining <= 0:
+                    break
+                if idx_part > 0:
+                    sep = " | "
+                    subtitle_text.append(sep)
+                    remaining -= len(sep)
+                if remaining <= 0:
+                    break
+                subtitle_text.append(label, style=style)
+                remaining -= len(label)
+                if remaining > 0:
+                    snippet = body.replace("\n", " ")[:remaining]
+                    subtitle_text.append(snippet)
+                    remaining -= len(snippet)
 
         detail_panel = Panel(
             detail_table,
             title=f"[bold]Step {cur_info['step']} Inspection[/]",
-            subtitle=payload_preview[:120] if payload_preview else None,
+            subtitle=subtitle_text,
             border_style="green",
         )
         layout["details"].update(detail_panel)
     else:
         layout["details"].update(Panel("No step selected.", border_style="dim"))
 
+    if integrity_valid is None or leaks is None:
+        if cassette_path.exists():
+            try:
+                report = verify_cassette_report(cassette_path)
+                if integrity_valid is None:
+                    integrity_valid = bool(report["integrity_valid"])
+                if leaks is None:
+                    leaks = list(report["leaks"])
+            except Exception:
+                if integrity_valid is None:
+                    integrity_valid = False
+                if leaks is None:
+                    leaks = []
+        else:
+            if integrity_valid is None:
+                integrity_valid = False
+            if leaks is None:
+                leaks = []
+
     footer_text = Text()
-    footer_text.append("🛡️ PII Check: Clean (0 leaks)   ", style="bold green")
-    footer_text.append("⛓️ Hash Chain: Verified [SHA-256]   ", style="bold blue")
+    if leaks:
+        footer_text.append(
+            f"🛡️ PII Check: {len(leaks)} leak(s) detected   ",
+            style="bold red",
+        )
+    else:
+        footer_text.append("🛡️ PII Check: Clean (0 leaks)   ", style="bold green")
+
+    if integrity_valid:
+        footer_text.append("⛓️ Hash Chain: Verified [SHA-256]   ", style="bold blue")
+    else:
+        footer_text.append("⛓️ Hash Chain: INVALID / TAMPERED   ", style="bold red")
+
     footer_text.append("💰 API Spend: $0.00 (Offline Replay)", style="bold yellow")
     layout["footer"].update(Panel(footer_text, border_style="dim"))
 
@@ -971,7 +1367,10 @@ def tui(
 ) -> None:
     """Launch interactive terminal flight deck to inspect agent trajectory steps."""
     try:
-        cassette = Cassette.load(cassette_path, verify_integrity=False)
+        report = verify_cassette_report(cassette_path)
+        integrity_valid = bool(report["integrity_valid"])
+        leaks = list(report["leaks"])
+        cassette = Cassette.load(cassette_path, verify_integrity=integrity_valid)
     except Exception as exc:
         console.print(f"[bold red]Error loading cassette:[/] {exc}")
         sys.exit(1)
@@ -981,7 +1380,13 @@ def tui(
         return
 
     selected_idx = min(max(step if step is not None else 0, 0), len(cassette.entries) - 1)
-    layout = _render_flight_deck(cassette, cassette_path, selected_idx)
+    layout = _render_flight_deck(
+        cassette,
+        cassette_path,
+        selected_idx,
+        integrity_valid=integrity_valid,
+        leaks=leaks,
+    )
     console.print(layout)
 
 
@@ -1027,6 +1432,57 @@ def merge(
     )
 
 
+def _run_proxy_command(
+    cassette_path: Path,
+    *,
+    host: str,
+    port: int,
+    mode: str,
+    upstream: str | None,
+    strategy: str,
+    simulate_latency: bool,
+    cors_origin: str | None,
+    har: Path | None,
+) -> None:
+    if strategy not in ("strict", "content", "fuzzy", "semantic"):
+        console.print(f"[bold red]Invalid matching strategy:[/] {strategy}")
+        raise typer.Exit(code=1)
+
+    try:
+        server = RerunnerProxyServer(
+            cassette_path,
+            host=host,
+            port=port,
+            mode=mode,
+            upstream_url=upstream,
+            matching_strategy=strategy,  # type: ignore[arg-type]
+            simulate_latency=simulate_latency,
+            cors_origin=cors_origin,
+            har_path=har,
+        )
+    except Exception as exc:
+        console.print(f"[bold red]Failed to start proxy server:[/] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    har_line = f"\n[bold cyan]HAR Export:[/] {har}" if har is not None else ""
+    console.print(
+        Panel(
+            f"[bold cyan]Proxy URL:[/] {server.base_url}\n"
+            f"[bold cyan]Mode:[/] {server.config.effective_mode} ({len(server.config.cassette.entries)} steps)\n"
+            f"[bold cyan]Strategy:[/] {strategy}{har_line}\n"
+            f"[dim]Point Node/Go/Rust/Python SDKs via OPENAI_BASE_URL={server.base_url}/v1 "
+            f"or ANTHROPIC_BASE_URL={server.base_url}[/]",
+            title="⚡ Rerunner Universal Replay Proxy",
+            border_style="cyan",
+        )
+    )
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        console.print("\n[yellow]Shutting down Rerunner proxy...[/]")
+        server.shutdown()
+
+
 @app.command()
 def serve(
     cassette_path: Path = typer.Argument(..., help="Path to the cassette file (.jsonl, .zst, .gz)"),
@@ -1060,43 +1516,77 @@ def serve(
         "--cors-origin",
         help="Access-Control-Allow-Origin value for browser agents (e.g. '*' or 'http://localhost:3000'). Disabled by default.",
     ),
+    har: Path | None = typer.Option(
+        None,
+        "--har",
+        help="Export captured HTTP proxy traffic as a sanitized HAR 1.2 JSON file.",
+    ),
 ) -> None:
     """Start a cross-language HTTP/SSE replay proxy for TypeScript, Go, Rust, or browser agents."""
-    if strategy not in ("strict", "content", "fuzzy", "semantic"):
-        console.print(f"[bold red]Invalid matching strategy:[/] {strategy}")
-        raise typer.Exit(code=1)
-
-    try:
-        server = RerunnerProxyServer(
-            cassette_path,
-            host=host,
-            port=port,
-            mode=mode,
-            upstream_url=upstream,
-            matching_strategy=strategy,  # type: ignore[arg-type]
-            simulate_latency=simulate_latency,
-            cors_origin=cors_origin,
-        )
-    except Exception as exc:
-        console.print(f"[bold red]Failed to start proxy server:[/] {exc}")
-        raise typer.Exit(code=1) from exc
-
-    console.print(
-        Panel(
-            f"[bold cyan]Proxy URL:[/] {server.base_url}\n"
-            f"[bold cyan]Mode:[/] {server.config.effective_mode} ({len(server.config.cassette.entries)} steps)\n"
-            f"[bold cyan]Strategy:[/] {strategy}\n"
-            f"[dim]Point Node/Go/Rust/Python SDKs via OPENAI_BASE_URL={server.base_url}/v1 "
-            f"or ANTHROPIC_BASE_URL={server.base_url}[/]",
-            title="⚡ Rerunner Universal Replay Proxy",
-            border_style="cyan",
-        )
+    _run_proxy_command(
+        cassette_path,
+        host=host,
+        port=port,
+        mode=mode,
+        upstream=upstream,
+        strategy=strategy,
+        simulate_latency=simulate_latency,
+        cors_origin=cors_origin,
+        har=har,
     )
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        console.print("\n[yellow]Shutting down Rerunner proxy...[/]")
-        server.shutdown()
+
+
+@app.command()
+def proxy(
+    cassette_path: Path = typer.Argument(..., help="Path to the cassette file (.jsonl, .zst, .gz)"),
+    host: str = typer.Option("127.0.0.1", "--host", help="Bind address for the proxy server."),
+    port: int = typer.Option(8080, "--port", "-p", min=0, max=65535, help="Port to listen on."),
+    mode: str = typer.Option(
+        "replay",
+        "--mode",
+        "-m",
+        help="Proxy operating mode: replay, record, or auto.",
+    ),
+    upstream: str | None = typer.Option(
+        None,
+        "--upstream",
+        "-u",
+        help="Upstream API base URL (e.g. https://api.openai.com) used when recording.",
+    ),
+    strategy: str = typer.Option(
+        "strict",
+        "--strategy",
+        "-s",
+        help="Request matching strategy: strict, content, fuzzy, or semantic.",
+    ),
+    simulate_latency: bool = typer.Option(
+        False,
+        "--simulate-latency",
+        help="Replay recorded SSE chunk delays in real time.",
+    ),
+    cors_origin: str | None = typer.Option(
+        None,
+        "--cors-origin",
+        help="Access-Control-Allow-Origin value for browser agents (e.g. '*' or 'http://localhost:3000'). Disabled by default.",
+    ),
+    har: Path | None = typer.Option(
+        None,
+        "--har",
+        help="Export captured HTTP proxy traffic as a sanitized HAR 1.2 JSON file.",
+    ),
+) -> None:
+    """Alias for ``rerunner serve`` starting the HTTP/SSE replay & record proxy."""
+    _run_proxy_command(
+        cassette_path,
+        host=host,
+        port=port,
+        mode=mode,
+        upstream=upstream,
+        strategy=strategy,
+        simulate_latency=simulate_latency,
+        cors_origin=cors_origin,
+        har=har,
+    )
 
 
 @app.command()
@@ -1268,6 +1758,74 @@ def sign(
         return
 
     console.print(f"Merkle root: [cyan]{merkle_root}[/]")
+
+
+@app.command(name="filter")
+def filter_cmd(
+    input_path: Path = typer.Argument(..., help="Input cassette path."),
+    output_path: Path = typer.Argument(..., help="Output filtered cassette path."),
+    model: str | None = typer.Option(
+        None, "--model", "-m", help="Filter entries matching model substring."
+    ),
+    status_code: int | None = typer.Option(
+        None, "--status-code", "-s", help="Filter HTTP entries by status code."
+    ),
+    entry_type: str | None = typer.Option(
+        None, "--entry-type", "-t", help="Filter by entry type (http, side_effect, tool)."
+    ),
+) -> None:
+    """Filter entries from a cassette and write a re-signed output cassette."""
+    summary = filter_cassette(
+        input_path,
+        output_path,
+        model=model,
+        status_code=status_code,
+        entry_type=entry_type,
+    )
+    console.print(
+        f"[bold green]✔ Filtered {summary['matched_steps']}/{summary['input_steps']} entries[/] -> {summary['output_path']}"
+    )
+
+
+@app.command()
+def split(
+    input_path: Path = typer.Argument(..., help="Input cassette path."),
+    output_dir: Path = typer.Argument(..., help="Directory for output cassette shards."),
+    chunk_size: int = typer.Option(50, "--chunk-size", "-n", min=1, help="Max entries per shard."),
+    prefix: str = typer.Option("part", "--prefix", "-p", help="Filename prefix for output shards."),
+) -> None:
+    """Split a large cassette into fixed-size, SHA-256 re-signed shard cassettes."""
+    summary = split_cassette(input_path, output_dir, chunk_size=chunk_size, prefix=prefix)
+    console.print(
+        f"[bold green]✔ Split {summary['total_steps']} entries into {summary['chunks']} shard(s)[/] in {output_dir}"
+    )
+
+
+@app.command()
+def completion(
+    shell: str = typer.Argument(
+        ...,
+        help="Shell to generate completion script for (bash, zsh, fish, powershell).",
+    ),
+) -> None:
+    """Print shell auto-completion script for Bash, Zsh, Fish, or PowerShell."""
+    import click.shell_completion
+    import typer.main
+
+    normalized = shell.strip().lower()
+    comp_cls = click.shell_completion.get_completion_class(normalized)
+    if comp_cls is None:
+        console.print(
+            f"[bold red]Unsupported shell:[/] {shell}. "
+            "Supported shells: bash, zsh, fish, powershell."
+        )
+        raise typer.Exit(code=1)
+
+    click_cmd: Any = typer.main.get_command(app)
+    script = comp_cls(click_cmd, {}, "rerunner", "_RERUNNER_COMPLETE").source()
+    sys.stdout.write(script)
+    if not script.endswith("\n"):
+        sys.stdout.write("\n")
 
 
 if __name__ == "__main__":

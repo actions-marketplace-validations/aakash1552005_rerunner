@@ -1,4 +1,4 @@
-"""Asynchronous HTTPX transport for buffered and SSE cassette recording and replay."""
+"""Asynchronous HTTPX transport for buffered, SSE and NDJSON cassette recording and replay."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from typing import Literal
 
 import httpx
 
+from rerunner._streaming import sanitize_stream, stream_kind
 from rerunner.cassette import Cassette, CassetteError
 from rerunner.matcher import (
     MatchingStrategy,
@@ -19,22 +20,15 @@ from rerunner.matcher import (
     normalize_body,
     normalize_headers,
 )
-from rerunner.models import CassetteEntry, RecordedRequest, RecordedResponse
+from rerunner.models import CassetteEntry, RecordedRequest, RecordedResponse, TerminalStreamFault
 from rerunner.sanitizer import (
     PiiRedactor,
     sanitize_body,
-    sanitize_chunks,
+    sanitize_buffered_response,
     sanitize_headers,
     sanitize_url,
 )
 from rerunner.storage import cassette_exists, resolve_cassette_ref
-
-
-def _is_event_stream(headers: httpx.Headers) -> bool:
-    """Return whether headers describe a server-sent event stream."""
-    content_type = str(headers.get("content-type", ""))
-    media_type = content_type.partition(";")[0].strip().lower()
-    return media_type == "text/event-stream"
 
 
 class _AsyncReplayByteStream(httpx.AsyncByteStream):
@@ -45,19 +39,23 @@ class _AsyncReplayByteStream(httpx.AsyncByteStream):
         chunks: list[bytes],
         chunk_delay_ms: int = 0,
         chunk_delays_ms: list[float] | None = None,
+        terminal_stream_fault: TerminalStreamFault | None = None,
     ) -> None:
         self.chunks = chunks
         self.chunk_delay_seconds = chunk_delay_ms / 1000 if chunk_delay_ms > 0 else 0.0
         self.chunk_delays_ms = chunk_delays_ms or []
+        self.terminal_stream_fault = terminal_stream_fault
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
         for index, chunk in enumerate(self.chunks):
-            if index > 0:
-                if self.chunk_delay_seconds > 0:
+            if self.chunk_delay_seconds > 0:
+                if index > 0:
                     await asyncio.sleep(self.chunk_delay_seconds)
-                elif index < len(self.chunk_delays_ms) and self.chunk_delays_ms[index] > 0:
-                    await asyncio.sleep(self.chunk_delays_ms[index] / 1000.0)
+            elif index < len(self.chunk_delays_ms) and self.chunk_delays_ms[index] > 0:
+                await asyncio.sleep(self.chunk_delays_ms[index] / 1000.0)
             yield chunk
+        if self.terminal_stream_fault == "connection_drop":
+            raise httpx.RemoteProtocolError("Injected terminal stream connection drop")
 
 
 class _RecordingAsyncByteStream(httpx.AsyncByteStream):
@@ -78,6 +76,7 @@ class _RecordingAsyncByteStream(httpx.AsyncByteStream):
         pii_redactor: PiiRedactor | None = None,
     ) -> None:
         self.real_response = real_response
+        self.ndjson = stream_kind(real_response.headers) == "ndjson"
         self.request = request
         self.step = step
         self.cassette = cassette
@@ -95,7 +94,10 @@ class _RecordingAsyncByteStream(httpx.AsyncByteStream):
     async def __aiter__(self) -> AsyncIterator[bytes]:
         self._last_chunk_time = time.perf_counter()
         try:
-            async for chunk in self.real_response.aiter_raw():
+            source = (
+                self.real_response.aiter_bytes() if self.ndjson else self.real_response.aiter_raw()
+            )
+            async for chunk in source:
                 now = time.perf_counter()
                 delay_ms = (
                     (now - self._last_chunk_time) * 1000.0
@@ -105,7 +107,7 @@ class _RecordingAsyncByteStream(httpx.AsyncByteStream):
                 self._last_chunk_time = now
                 self.chunks.append(chunk)
                 self.chunk_delays_ms.append(round(delay_ms, 2))
-                if b"data: [DONE]" in chunk:
+                if not self.ndjson and b"data: [DONE]" in chunk:
                     self._stream_completed = True
                 yield chunk
             self._stream_completed = True
@@ -140,7 +142,6 @@ class _RecordingAsyncByteStream(httpx.AsyncByteStream):
         ):
             return
 
-        response_bytes = b"".join(self.chunks)
         cleaned_headers = sanitize_headers(
             normalize_headers(dict(self.request.headers)), pii_redactor=self.pii_redactor
         )
@@ -148,13 +149,8 @@ class _RecordingAsyncByteStream(httpx.AsyncByteStream):
         cleaned_req_body = sanitize_body(
             normalize_body(self.body_bytes), pii_redactor=self.pii_redactor
         )
-        cleaned_resp_body = sanitize_body(
-            response_bytes.decode("utf-8", errors="replace"), pii_redactor=self.pii_redactor
-        )
-
-        cleaned_chunks = sanitize_chunks(
-            [chunk.decode("utf-8", errors="replace") for chunk in self.chunks],
-            pii_redactor=self.pii_redactor,
+        cleaned_resp_body, cleaned_chunks = sanitize_stream(
+            self.chunks, ndjson=self.ndjson, pii_redactor=self.pii_redactor
         )
 
         cleaned_resp_headers = sanitize_headers(
@@ -209,6 +205,7 @@ class AsyncCassetteTransport(httpx.AsyncBaseTransport):
         pii_redactor: PiiRedactor | None = None,
         semantic_threshold: float = 0.80,
         embedding_fn: Callable[[str], list[float]] | None = None,
+        strict_order: bool = False,
     ) -> None:
         if chunk_delay_ms < 0:
             raise ValueError("chunk_delay_ms must be non-negative")
@@ -223,6 +220,7 @@ class AsyncCassetteTransport(httpx.AsyncBaseTransport):
         self.pii_redactor = pii_redactor
         self.semantic_threshold = semantic_threshold
         self.embedding_fn = embedding_fn
+        self.strict_order = strict_order
         self._step_lock = threading.Lock()
         self._step_counter = 0
         self._active_recording_streams: list[_RecordingAsyncByteStream] = []
@@ -245,7 +243,12 @@ class AsyncCassetteTransport(httpx.AsyncBaseTransport):
     def next_step(self) -> int:
         """Atomically increment and return the next step index."""
         with self._step_lock:
-            self._step_counter += 1
+            if self.mode == "replay":
+                self._step_counter += 1
+            else:
+                self._step_counter = self.cassette.next_interaction_step(
+                    fork=self.mode == "fork", http_step=self._step_counter + 1
+                )
             return self._step_counter
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
@@ -274,11 +277,14 @@ class AsyncCassetteTransport(httpx.AsyncBaseTransport):
                 incoming_body=body_bytes,
                 semantic_threshold=self.semantic_threshold,
                 embedding_fn=self.embedding_fn,
+                strict_order=self.strict_order,
+                pii_redactor=self.pii_redactor,
             )
             if match is None or match.response is None:
+                cleaned_url = sanitize_url(str(request.url), pii_redactor=self.pii_redactor)
                 raise CassetteError(
                     f"[Async Step {current_step}] No cassette match found in replay mode for "
-                    f"{request.method} {request.url} (key: {request_key[:12]}...)"
+                    f"{request.method} {cleaned_url} (key: {request_key[:12]}...)"
                 )
 
             if match.response.is_streaming:
@@ -289,6 +295,7 @@ class AsyncCassetteTransport(httpx.AsyncBaseTransport):
                         [chunk.encode("utf-8") for chunk in match.response.chunks],
                         chunk_delay_ms=self.chunk_delay_ms,
                         chunk_delays_ms=match.response.chunk_delays_ms,
+                        terminal_stream_fault=match.response.terminal_stream_fault,
                     ),
                     request=request,
                 )
@@ -296,14 +303,14 @@ class AsyncCassetteTransport(httpx.AsyncBaseTransport):
             return httpx.Response(
                 status_code=match.response.status_code,
                 headers=match.response.headers,
-                content=match.response.body.encode("utf-8"),
+                content=match.response.body_bytes(),
                 request=request,
             )
 
         # LIVE EXECUTION
         real_response = await self.real_transport.handle_async_request(request)
 
-        is_streaming = _is_event_stream(real_response.headers)
+        is_streaming = stream_kind(real_response.headers) is not None
 
         live_return_headers = dict(real_response.headers)
         live_return_headers.pop("content-encoding", None)
@@ -336,8 +343,8 @@ class AsyncCassetteTransport(httpx.AsyncBaseTransport):
         )
         cleaned_url = sanitize_url(str(request.url), pii_redactor=self.pii_redactor)
         cleaned_req_body = sanitize_body(normalize_body(body_bytes), pii_redactor=self.pii_redactor)
-        cleaned_resp_body = sanitize_body(
-            response_bytes.decode("utf-8", errors="replace"), pii_redactor=self.pii_redactor
+        cleaned_resp_body, is_base64 = sanitize_buffered_response(
+            response_bytes, pii_redactor=self.pii_redactor
         )
 
         cleaned_resp_headers = sanitize_headers(
@@ -360,6 +367,7 @@ class AsyncCassetteTransport(httpx.AsyncBaseTransport):
             body=cleaned_resp_body,
             chunks=[],
             is_streaming=False,
+            is_base64=is_base64,
             http_version=real_response.extensions.get("http_version", b"HTTP/1.1").decode(
                 "ascii", errors="ignore"
             ),
